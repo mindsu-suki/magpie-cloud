@@ -226,3 +226,52 @@ func TestCloudFetchParallelAndApply(t *testing.T) {
 		t.Fatalf("Apply counts = %+v, want 1 model and 1 provider", counts)
 	}
 }
+
+func TestCloudRoutingGroupOffArray(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"group/fast","owned_by":"magpie","display_name":"Fast"}]}`))
+		case "/v1/magpie/admin/providers":
+			_, _ = w.Write([]byte(`{"providers":[{"id":"ds","name":"DeepSeek","off":false}]}`))
+		case "/v1/magpie/admin/routing-groups":
+			_, _ = w.Write([]byte(`{"groups":[{"id":"fast","ref":"group/fast","name":"Fast Team","icons":["deepseek"],"members":["ds/deepseek-v4","or/qwen"],"off":["or/qwen"]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer ResetCloudCatalog()
+	ResetCloudCatalog()
+
+	res, err := FetchCloud(context.Background(), srv.URL, "sk-admin", "")
+	if err != nil {
+		t.Fatalf("FetchCloud: %v", err)
+	}
+	if len(res.cf.Groups) != 1 || res.cf.Groups[0].Name != "Fast Team" {
+		t.Fatalf("FetchCloud groups = %+v, want Fast Team", res.cf.Groups)
+	}
+	if len(res.cf.Groups[0].Off) != 1 || res.cf.Groups[0].Off[0] != "or/qwen" {
+		t.Fatalf("FetchCloud group.Off = %v, want [or/qwen]", res.cf.Groups[0].Off)
+	}
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	c, err := SyncCloudNow(context.Background())
+	if err != nil {
+		t.Fatalf("SyncCloudNow: %v", err)
+	}
+	if c.Groups != 1 {
+		t.Fatalf("SyncCloudNow Groups = %d, want 1", c.Groups)
+	}
+	groups := cloudGroupEntries()
+	if len(groups) != 1 || groups[0].Name != "Fast Team" {
+		t.Fatalf("cloudGroupEntries = %+v, want Fast Team", groups)
+	}
+}

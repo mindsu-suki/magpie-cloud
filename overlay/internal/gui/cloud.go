@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
@@ -897,6 +899,22 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 		return cloudRoute{webOnly: true}, true
 	}
 	return cloudRoute{}, false
+}
+
+var cloudLastFree atomic.Int64
+
+// cloudReleaseMemorySoon returns freed Go heap pages to the OS when the main
+// window hides in cloud-only mode, throttled to at most once every 30s.
+func cloudReleaseMemorySoon() {
+	now := time.Now().UnixNano()
+	prev := cloudLastFree.Load()
+	if prev > 0 && now-prev < int64(30*time.Second) {
+		return
+	}
+	if !cloudLastFree.CompareAndSwap(prev, now) {
+		return
+	}
+	go debug.FreeOSMemory()
 }
 
 // cloudProxy intercepts cloud-managed /api/* routes before they touch local

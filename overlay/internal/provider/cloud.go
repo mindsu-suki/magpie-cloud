@@ -98,7 +98,7 @@ type cloudRoutingGroup struct {
 	Name    string   `json:"name"`
 	Icons   []string `json:"icons"`
 	Members []string `json:"members"`
-	Off     bool     `json:"off"`
+	Off     []string `json:"off"`
 }
 
 type cloudCacheFile struct {
@@ -537,14 +537,20 @@ func FetchCloud(ctx context.Context, baseURL, adminKey, agentKey string) (*Cloud
 	}
 	var pr cloudProvidersResp
 	if pErr == nil {
-		_ = json.Unmarshal(pBody, &pr)
+		if err := json.Unmarshal(pBody, &pr); err != nil {
+			log.Printf("cloud: admin providers parse skipped: %v", err)
+			pBody, pTag = nil, ""
+		}
 	} else {
 		log.Printf("cloud: admin providers read skipped: %v", pErr)
 		pBody, pTag = nil, ""
 	}
 	var gr cloudGroupsResp
 	if gErr == nil {
-		_ = json.Unmarshal(gBody, &gr)
+		if err := json.Unmarshal(gBody, &gr); err != nil {
+			log.Printf("cloud: admin routing-groups parse skipped: %v", err)
+			gBody, gTag = nil, ""
+		}
 	} else {
 		log.Printf("cloud: admin routing-groups read skipped: %v", gErr)
 		gBody, gTag = nil, ""
@@ -697,12 +703,26 @@ func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 	}
 	var pr cloudProvidersResp
 	if len(nextState.providers.body) > 0 {
-		_ = json.Unmarshal(nextState.providers.body, &pr)
+		if err := json.Unmarshal(nextState.providers.body, &pr); err != nil {
+			log.Printf("cloud: admin providers parse skipped: %v", err)
+			nextState.providers = prev.providers
+			if len(prev.providers.body) > 0 {
+				_ = json.Unmarshal(prev.providers.body, &pr)
+			}
+		}
 	}
 	var gr cloudGroupsResp
 	if len(nextState.groups.body) > 0 {
-		_ = json.Unmarshal(nextState.groups.body, &gr)
+		if err := json.Unmarshal(nextState.groups.body, &gr); err != nil {
+			log.Printf("cloud: admin routing-groups parse skipped: %v", err)
+			nextState.groups = prev.groups
+			if len(prev.groups.body) > 0 {
+				_ = json.Unmarshal(prev.groups.body, &gr)
+			}
+		}
 	}
+	rawHash = rawCloudHash(cfg.URL, nextState.models.body, nextState.providers.body, nextState.groups.body)
+	nextState.rawHash = rawHash
 
 	cf := cloudCacheFile{
 		URL:       cfg.URL,

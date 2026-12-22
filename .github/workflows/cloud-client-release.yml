@@ -107,11 +107,12 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go test -tags nogui ./internal/cloudmode
+          go test -tags nogui ./internal/plugin -run TestCloudDisablesPluginHostFromInit
           go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
-          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply'
+          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray'
           go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
-          go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag'
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
+          go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
 
       - name: Split core and plugin i18n assets by language
         if: steps.need.outputs.build == 'true'
@@ -211,6 +212,11 @@ jobs:
           - Asset: \`magpie-cloud-windows-amd64.exe\` (verified via \`SHA256SUMS\`)
 
           ### Optimizations over \`main\`
+          - **Plugin host truly disabled from process startup** (\`internal/plugin/cloud.go\`): disables \`magpie-bun.exe\`, background plugin listing, and page services in \`init()\` (before \`cli/main.go\` runs), eliminating the ~58–107 MB Bun child process and its 5s Trae polling in both launcher and main processes.
+          - **Conservative WebView2 & Go memory trimming (keeps frosted-glass \`backdrop-filter\` & GPU)**: disables non-visual Chromium features/switches (\`MediaRouter\`, \`OptimizationHints\`, \`TranslateUI\`, \`AutofillServerCommunication\`, \`BackForwardCache\`, \`InterestFeedContentSuggestions\`, \`--disable-background-networking\`, \`--disable-component-update\`, \`--disable-gpu-memory-buffer-video-frames\`) while respecting user flags; skips pre-warming the hidden tray panel WebView2; extends \`lowWhileHidden\` to drop WebView2 to low memory target on minimize and 15s debounced blur; skips eager local gateway usage-ledger warm-up in \`warmSteps()\`; runs throttled \`debug.FreeOSMemory()\` when hiding the main window.
+          - **Bug fixes from live log diagnostics**:
+            - Fixes \`cloudRoutingGroup.Off\` from \`bool\` to \`[]string\` (matching \`provider.Group.Off\`) and logs/preserves last-good payloads on admin JSON parse errors.
+            - Skips \`CloudBorrowID\` (\`"cloud"\`) in \`library.UseRemoteLibraries\` to eliminate the recurring \`no provider "cloud"\` error loop.
           - **Build-time per-language i18n splitting** (\`scripts/split-i18n.mjs\`): splits core \`i18n.js\` (~4.2 MB) and all 6 built-in plugin \`i18n.js\` files (~2.3 MB) into \`i18n.<lang>.js\` + tiny loaders so each WebView2 window parses and keeps only the active language (English ~20 KB vs ~6.5 MB, Chinese ~1.1 MB vs ~6.5 MB).
           - **Cloud config hot path**: lock-free \`atomic.Pointer\` cache in \`cloudmode.Load()\` with throttled \`os.Stat\` (eliminates repeated Windows filesystem syscalls on every URL/key check); exports pooled HTTP/2 \`Transport()\` with 64 KB buffers.
           - **Cloud catalog sync & Save/Test**: parallel \`FetchCloud\`/\`ProbeCloud\` (1 wave of 3 GETs instead of serial calls; \`Save & Sync\` no longer double-fetches 6 GETs); parallel \`probeWebKey\` on \`Test\`; per-endpoint \`ETag\`/\`If-None-Match\` + raw-body SHA-256 short-circuit skips JSON unmarshal, snapshot rebuild, and disk writes when unchanged; trailing \`SyncCloudSoon\` flag avoids dropping overlapping edits.

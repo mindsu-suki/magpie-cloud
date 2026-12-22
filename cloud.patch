@@ -321,6 +321,29 @@ index 407b19cbc..2829e331b 100644
  }
  
  // noFramedAPI turns away a request for /api that no page of the window's
+diff --git a/internal/gui/app.go b/internal/gui/app.go
+index 60ac0f78a..e897f5bfe 100644
+--- a/internal/gui/app.go
++++ b/internal/gui/app.go
+@@ -359,6 +359,9 @@ func windowsOptions() application.WindowsOptions {
+ 	disabled, enabled, other := webView2Args(webview2env.Args)
+ 	disabled = sharedFrameProcess(disabled, enabled)
+ 	disabled = occlusionOff(disabled, enabled)
++	if CloudOnly {
++		disabled, other = cloudLowMemArgs(disabled, enabled, other)
++	}
+ 	return application.WindowsOptions{
+ 		DisableQuitOnLastWindowClosed: true,
+ 		WebviewUserDataPath:           appdir.WebView(),
+@@ -570,7 +573,7 @@ func Run(version string, showMain bool, link string) error {
+ 	// made-again path hasn't been run in a real window there.
+ 	if !panelOnFirstOpen(runtime.GOOS) {
+ 		h.panel = h.makePanel()
+-	} else {
++	} else if !CloudOnly {
+ 		// unless it is opened here: then it is made a moment after start,
+ 		// so the first click finds its page drawn, not loading (panelAhead)
+ 		h.makePanelAhead(panelAheadAfter)
 diff --git a/internal/gui/assets/app.js b/internal/gui/assets/app.js
 index 73bb7239d..48e4b9b79 100644
 --- a/internal/gui/assets/app.js
@@ -909,6 +932,166 @@ index 1aca390ca..0cb840302 100644
  // lightStep is one look at a window: ticks is how many looks in a row have
  // found it closed before this one. It says that count now and whether the
  // window's webview is to go. With the mode off, or the window shown, the
+diff --git a/internal/gui/mainwindow.go b/internal/gui/mainwindow.go
+index 62629a718..6bb961929 100644
+--- a/internal/gui/mainwindow.go
++++ b/internal/gui/mainwindow.go
+@@ -87,6 +87,9 @@ func (h *host) hideMain() {
+ 		}
+ 	})
+ 	h.dock(settings.Load(), false)
++	if CloudOnly {
++		cloudReleaseMemorySoon()
++	}
+ }
+ 
+ // leaveFullscreenThenHide takes the closed full-screen window out of full
+diff --git a/internal/gui/memtarget_windows.go b/internal/gui/memtarget_windows.go
+index 73e75912b..38c77ab83 100644
+--- a/internal/gui/memtarget_windows.go
++++ b/internal/gui/memtarget_windows.go
+@@ -6,7 +6,9 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"reflect"
++	"sync"
+ 	"syscall"
++	"time"
+ 	"unsafe"
+ 
+ 	"github.com/wailsapp/wails/v3/pkg/application"
+@@ -25,23 +27,97 @@ import (
+ // normal as it is shown. The page stays loaded and running, unlike
+ // lightweight mode, which lets the webview go.
+ 
+-// lowWhileHidden sets w's memory target on each hide and show, and on the
+-// low one once its first page has come while it is still hidden (a window
+-// made hidden, as both are at the start, is never sent a hide).
++// blurLowAfter is how long an unfocused main window waits before dropping
++// WebView2 to its low memory target, avoiding thrash on brief alt-tabs.
++const blurLowAfter = 15 * time.Second
++
++// lowWhileHidden sets w's memory target on hide, minimise, show, restore,
++// debounced blur (for the main window), and once its first page finishes
++// loading while out of sight.
+ func lowWhileHidden(w *application.WebviewWindow) {
+-	set := func(low bool) {
++	var (
++		hasApplied bool
++		appliedLow bool
++		timerMu    sync.Mutex
++		blurTimer  *time.Timer
++	)
++	cancelBlur := func() {
++		timerMu.Lock()
++		if blurTimer != nil {
++			blurTimer.Stop()
++			blurTimer = nil
++		}
++		timerMu.Unlock()
++	}
++	apply := func(low, force bool) {
+ 		application.InvokeAsync(func() {
+-			if low && w.IsVisible() {
+-				return // shown again meanwhile
++			if low && w.IsVisible() && !w.IsMinimised() && w.IsFocused() {
++				return // shown/focused again meanwhile
++			}
++			if !low && (!w.IsVisible() || w.IsMinimised()) {
++				return
++			}
++			if !force && hasApplied && appliedLow == low {
++				return
+ 			}
+ 			if err := memoryTarget(w, low); err != nil {
+ 				log.Printf("webview memory target (%s window): %v", w.Name(), err)
++				return
+ 			}
++			hasApplied, appliedLow = true, low
+ 		})
+ 	}
+-	w.OnWindowEvent(events.Windows.WindowHide, func(*application.WindowEvent) { set(true) })
+-	w.OnWindowEvent(events.Windows.WindowShow, func(*application.WindowEvent) { set(false) })
+-	w.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) { set(true) })
++	lowNow := func() {
++		cancelBlur()
++		apply(true, false)
++	}
++	normalNow := func() {
++		cancelBlur()
++		apply(false, false)
++	}
++	w.OnWindowEvent(events.Windows.WindowHide, func(*application.WindowEvent) { lowNow() })
++	w.OnWindowEvent(events.Windows.WindowMinimise, func(*application.WindowEvent) { lowNow() })
++	w.OnWindowEvent(events.Windows.WindowShow, func(*application.WindowEvent) { normalNow() })
++	w.OnWindowEvent(events.Windows.WindowUnMinimise, func(*application.WindowEvent) { normalNow() })
++	w.OnWindowEvent(events.Windows.WindowRestore, func(*application.WindowEvent) { normalNow() })
++	w.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
++		application.InvokeAsync(func() {
++			if w.IsVisible() && !w.IsMinimised() {
++				return
++			}
++			if err := memoryTarget(w, true); err != nil {
++				log.Printf("webview memory target (%s window): %v", w.Name(), err)
++				return
++			}
++			hasApplied, appliedLow = true, true
++		})
++	})
++	if w.Name() == "main" {
++		scheduleBlur := func() {
++			timerMu.Lock()
++			if blurTimer != nil {
++				blurTimer.Stop()
++			}
++			blurTimer = time.AfterFunc(blurLowAfter, func() {
++				application.InvokeAsync(func() {
++					if !w.IsVisible() || w.IsMinimised() || !w.IsFocused() {
++						if !hasApplied || !appliedLow {
++							if err := memoryTarget(w, true); err != nil {
++								log.Printf("webview memory target (%s window): %v", w.Name(), err)
++								return
++							}
++							hasApplied, appliedLow = true, true
++						}
++					}
++				})
++			})
++			timerMu.Unlock()
++		}
++		w.OnWindowEvent(events.Windows.WindowInactive, func(*application.WindowEvent) { scheduleBlur() })
++		w.OnWindowEvent(events.Windows.WindowKillFocus, func(*application.WindowEvent) { scheduleBlur() })
++		w.OnWindowEvent(events.Windows.WindowActive, func(*application.WindowEvent) { normalNow() })
++		w.OnWindowEvent(events.Windows.WindowSetFocus, func(*application.WindowEvent) { normalNow() })
++	}
+ }
+ 
+ // WebView2's COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL values.
+diff --git a/internal/gui/sessions.go b/internal/gui/sessions.go
+index b416a4a02..05019d604 100644
+--- a/internal/gui/sessions.go
++++ b/internal/gui/sessions.go
+@@ -1145,6 +1145,11 @@ func warmStart() {
+ // Turned on later, a page's first ask reads what it needs.
+ func warmSteps() []func() {
+ 	sess, use := pageShown("sessions"), pageShown("usage")
++	if CloudOnly {
++		// In cloud-only mode, /api/usage* is proxied straight to the cloud server,
++		// so warming the local gateway usage ledger wastes memory.
++		use = false
++	}
+ 	var steps []func()
+ 	if sess || use {
+ 		steps = append(steps, func() { warmStats(0, 30) })
+@@ -1152,7 +1157,7 @@ func warmSteps() []func() {
+ 	if use {
+ 		steps = append(steps, func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) })
+ 	}
+-	if sess || use {
++	if !CloudOnly && (sess || use) {
+ 		steps = append(steps, func() {
+ 			if slices.ContainsFunc(statsFor(0).Keys, func(k string) bool { return strings.HasPrefix(k, "codex:") }) {
+ 				underTightGC(warmCodexEffort)
 diff --git a/internal/gui/update.go b/internal/gui/update.go
 index bde526258..7f9aea917 100644
 --- a/internal/gui/update.go
@@ -935,6 +1118,73 @@ index bde526258..7f9aea917 100644
  	// a page's word of the user's input, which a restart by itself waits
  	// for to end (inUseAt); open: a dialog is open
  	mux.HandleFunc("POST /api/update/using", func(rw http.ResponseWriter, r *http.Request) {
+diff --git a/internal/gui/webview2.go b/internal/gui/webview2.go
+index 7374818b3..565c75cf9 100644
+--- a/internal/gui/webview2.go
++++ b/internal/gui/webview2.go
+@@ -142,6 +142,48 @@ func occlusionOff(disabled, enabled []string) []string {
+ 	return addFeatures(disabled, webViewOcclusion)
+ }
+ 
++var cloudDisabledFeatures = []string{
++	"MediaRouter",
++	"OptimizationHints",
++	"TranslateUI",
++	"AutofillServerCommunication",
++	"BackForwardCache",
++	"InterestFeedContentSuggestions",
++}
++
++var cloudBrowserSwitches = []string{
++	"--disable-background-networking",
++	"--disable-component-update",
++	"--disable-gpu-memory-buffer-video-frames",
++}
++
++// cloudLowMemArgs appends conservative, non-visual Chromium trimmings for
++// cloud-only Windows builds while preserving GPU rendering, backdrop-filter
++// blur, and any feature or switch explicitly set by the user.
++func cloudLowMemArgs(disabled, enabled, other []string) ([]string, []string) {
++	for _, f := range cloudDisabledFeatures {
++		if !slices.Contains(enabled, f) && !slices.Contains(disabled, f) {
++			disabled = append(disabled, f)
++		}
++	}
++	hasSwitch := func(flag string) bool {
++		want, _, _ := strings.Cut(flag, "=")
++		for _, a := range other {
++			k, _, _ := strings.Cut(a, "=")
++			if k == want {
++				return true
++			}
++		}
++		return false
++	}
++	for _, flag := range cloudBrowserSwitches {
++		if !hasSwitch(flag) {
++			other = append(other, flag)
++		}
++	}
++	return disabled, other
++}
++
+ // addFeatures adds a comma list's features to have, each once.
+ func addFeatures(have []string, list string) []string {
+ 	for _, f := range strings.Split(strings.Trim(list, `"`), ",") {
+diff --git a/internal/library/borrow.go b/internal/library/borrow.go
+index c1248924b..dac61af9d 100644
+--- a/internal/library/borrow.go
++++ b/internal/library/borrow.go
+@@ -737,6 +737,9 @@ func UseRemoteLibrary(ctx context.Context, id string) (*BorrowResult, error) {
+ // on.
+ func UseRemoteLibraries(ctx context.Context) {
+ 	for _, id := range slices.Sorted(maps.Keys(BorrowedOn())) {
++		if id == CloudBorrowID {
++			continue
++		}
+ 		borrowRemoteIfDue(ctx, id)
+ 	}
+ }
 diff --git a/internal/library/instructions.go b/internal/library/instructions.go
 index 1f26ea164..774662cc6 100644
 --- a/internal/library/instructions.go
@@ -1113,10 +1363,20 @@ index b65dc5390..9440508dd 100644
  		log.Println("library: a WSL distro that started:", err)
  		return
 diff --git a/internal/plugin/host.go b/internal/plugin/host.go
-index 7d155c0c5..ae74f1de3 100644
+index 7d155c0c5..bff794c5e 100644
 --- a/internal/plugin/host.go
 +++ b/internal/plugin/host.go
-@@ -1377,7 +1377,15 @@ func staleStop() {
+@@ -1139,6 +1139,9 @@ func Running() bool {
+ // too, so one started before the gateway moved (hostAddr) is started
+ // again with the address the page's service needs.
+ func Warm(ctx context.Context) error {
++	if DisableHost.Load() {
++		return nil
++	}
+ 	if !Running() && !HasBun() {
+ 		return nil
+ 	}
+@@ -1377,7 +1380,15 @@ func staleStop() {
  	hostMu.Unlock()
  }
  
@@ -1132,6 +1392,51 @@ index 7d155c0c5..ae74f1de3 100644
  	bun, err := hostBun(ctx)
  	if err != nil {
  		return nil, err
+@@ -1626,7 +1637,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
+ // service's port: a plugin that waits for its port then holds the
+ // command up, and goes on trying it in the background, to take it from
+ // the app's host when that restarts (#5187).
+-func ServePages(on bool) { noPageServices.Store(!on) }
++func ServePages(on bool) { noPageServices.Store(!on || DisableHost.Load()) }
+ 
+ var noPageServices atomic.Bool
+ 
+diff --git a/internal/plugin/providers.go b/internal/plugin/providers.go
+index f80f060d1..bec57effb 100644
+--- a/internal/plugin/providers.go
++++ b/internal/plugin/providers.go
+@@ -903,7 +903,7 @@ func refreshProvidersInBackground(ctx context.Context, epoch uint64) {
+ 			provWaiting = false
+ 			provMu.Unlock()
+ 		}
+-		if ctx.Err() == nil && (Running() || HasBun()) {
++		if ctx.Err() == nil && !DisableHost.Load() && (Running() || HasBun()) {
+ 			refreshProvidersWithRetry(ctx, epoch)
+ 		}
+ 		provMu.Lock()
+@@ -1238,7 +1238,12 @@ var refreshing sync.WaitGroup
+ // running as it exited, its call to a browser-backed plugin's models still
+ // pending: that orphan opened the same Chrome profiles as the gateway's
+ // host, and Chrome refused them (#7146). It gives what was set before.
+-func ListInBackground(on bool) (was bool) { return !noBackgroundList.Swap(!on) }
++func ListInBackground(on bool) (was bool) {
++	if on && DisableHost.Load() {
++		return !noBackgroundList.Swap(true)
++	}
++	return !noBackgroundList.Swap(!on)
++}
+ 
+ var noBackgroundList atomic.Bool
+ 
+@@ -1417,7 +1422,7 @@ func Cached() []Provider {
+ 		// Whether one is already in flight is read and set under one lock,
+ 		// so two callers asking at once start one refresh, not two.
+ 		provMu.Lock()
+-		start := !provBusy && !provGood && !provTried && !provSettling && !noBackgroundList.Load()
++		start := !provBusy && !provGood && !provTried && !provSettling && !noBackgroundList.Load() && !DisableHost.Load()
+ 		var ctx context.Context
+ 		if start {
+ 			ctx, provCancel = context.WithCancel(context.Background())
 diff --git a/internal/provider/group.go b/internal/provider/group.go
 index 54920fdfc..dee14e4fe 100644
 --- a/internal/provider/group.go

@@ -660,3 +660,54 @@ func TestCloudRewriteGatewayPreservesRawPayload(t *testing.T) {
 		t.Fatalf("gateway fields not rewritten: %s", s)
 	}
 }
+
+func TestCloudLowMemArgs(t *testing.T) {
+	disabled, enabled, other := webView2Args(`--enable-features=MediaRouter --disable-features=RendererCodeIntegrity --disable-background-networking=custom --foo`)
+	disabled, other = cloudLowMemArgs(disabled, enabled, other)
+
+	has := func(list []string, want string) bool {
+		for _, v := range list {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	if has(disabled, "MediaRouter") {
+		t.Fatalf("must respect user-enabled MediaRouter, disabled=%v", disabled)
+	}
+	if !has(disabled, "RendererCodeIntegrity") || !has(disabled, "BackForwardCache") || !has(disabled, "OptimizationHints") {
+		t.Fatalf("expected user disabled + cloud disabled features, got %v", disabled)
+	}
+	bgCount := 0
+	for _, a := range other {
+		if strings.HasPrefix(a, "--disable-background-networking") {
+			bgCount++
+		}
+		if a == "--disable-gpu" {
+			t.Fatalf("conservative preset must not pass --disable-gpu: %v", other)
+		}
+	}
+	if bgCount != 1 || !has(other, "--disable-background-networking=custom") {
+		t.Fatalf("must preserve user switch without duplicating, other=%v", other)
+	}
+	if !has(other, "--disable-component-update") || !has(other, "--disable-gpu-memory-buffer-video-frames") {
+		t.Fatalf("expected conservative cloud switches, got %v", other)
+	}
+}
+
+func TestCloudWarmStepsSkipsLocalUsage(t *testing.T) {
+	orig := pageShown
+	t.Cleanup(func() { pageShown = orig })
+
+	pageShown = func(id string) bool { return id == "usage" }
+	if steps := warmSteps(); len(steps) != 0 {
+		t.Fatalf("CloudOnly with only usage shown must schedule 0 warm steps, got %d", len(steps))
+	}
+
+	pageShown = func(id string) bool { return id == "sessions" || id == "usage" }
+	if steps := warmSteps(); len(steps) != 1 {
+		t.Fatalf("CloudOnly with sessions+usage shown must keep only warmStats (1 step), got %d", len(steps))
+	}
+}
