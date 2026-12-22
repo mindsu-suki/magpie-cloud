@@ -31,6 +31,8 @@ const CloudOnly = true
 
 const (
 	cloudRefreshEvery = 60 * time.Second
+	cloudIdleEvery    = 5 * time.Minute
+	cloudIdleAfter    = 3 * time.Minute
 	cloudCacheName    = "cloud-catalog.json"
 )
 
@@ -482,20 +484,39 @@ func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 	}
 	client := cloudmode.HTTPClient(20 * time.Second)
 
-	var mr cloudModelsResp
-	if err := cloudGetJSON(ctx, client, cfg.URL, "/v1/models", cfg.EffectiveAgentKey(), cloudModelHeaders, &mr); err != nil {
-		cloudmode.SetHealth(false, err.Error())
-		return CloudCounts{}, err
-	}
+	var (
+		mr    cloudModelsResp
+		mrErr error
+		pr    cloudProvidersResp
+		prErr error
+		gr    cloudGroupsResp
+		grErr error
+		wg    sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		mrErr = cloudGetJSON(ctx, client, cfg.URL, "/v1/models", cfg.EffectiveAgentKey(), cloudModelHeaders, &mr)
+	}()
+	go func() {
+		defer wg.Done()
+		prErr = cloudGetJSON(ctx, client, cfg.URL, "/v1/magpie/admin/providers", cfg.EffectiveAdminKey(), nil, &pr)
+	}()
+	go func() {
+		defer wg.Done()
+		grErr = cloudGetJSON(ctx, client, cfg.URL, "/v1/magpie/admin/routing-groups", cfg.EffectiveAdminKey(), nil, &gr)
+	}()
+	wg.Wait()
 
-	var pr cloudProvidersResp
-	if err := cloudGetJSON(ctx, client, cfg.URL, "/v1/magpie/admin/providers", cfg.EffectiveAdminKey(), nil, &pr); err != nil {
-		log.Printf("cloud: admin providers read skipped: %v", err)
+	if mrErr != nil {
+		cloudmode.SetHealth(false, mrErr.Error())
+		return CloudCounts{}, mrErr
 	}
-
-	var gr cloudGroupsResp
-	if err := cloudGetJSON(ctx, client, cfg.URL, "/v1/magpie/admin/routing-groups", cfg.EffectiveAdminKey(), nil, &gr); err != nil {
-		log.Printf("cloud: admin routing-groups read skipped: %v", err)
+	if prErr != nil {
+		log.Printf("cloud: admin providers read skipped: %v", prErr)
+	}
+	if grErr != nil {
+		log.Printf("cloud: admin routing-groups read skipped: %v", grErr)
 	}
 
 	cf := cloudCacheFile{
@@ -513,9 +534,11 @@ func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 	cloudSnap = snap
 	cloudMu.Unlock()
 
-	if b, err := json.Marshal(cf); err == nil {
-		_ = os.MkdirAll(filepath.Dir(cloudCachePath()), 0o700)
-		_ = edit.WriteAtomic(cloudCachePath(), b)
+	if changed || !fileExists(cloudCachePath()) {
+		if b, err := json.Marshal(cf); err == nil {
+			_ = os.MkdirAll(filepath.Dir(cloudCachePath()), 0o700)
+			_ = edit.WriteAtomic(cloudCachePath(), b)
+		}
 	}
 
 	cloudmode.SetHealth(true, "")
@@ -550,28 +573,35 @@ func SyncCloudSoon() {
 	}()
 }
 
-// KeepCloudSynced refreshes the cloud catalog on startup and periodically.
+// KeepCloudSynced refreshes the cloud catalog on startup and periodically,
+// backing off when the desktop UI has been idle.
 func KeepCloudSynced(ctx context.Context) {
 	if cloudmode.Configured() {
 		if _, err := SyncCloudNow(ctx); err != nil {
 			log.Printf("cloud: initial sync: %v", err)
 		}
 	}
-	t := time.NewTicker(cloudRefreshEvery)
-	defer t.Stop()
+	nextWait := func() time.Duration {
+		if cloudmode.IdleFor() >= cloudIdleAfter {
+			return cloudIdleEvery
+		}
+		return cloudRefreshEvery
+	}
+	timer := time.NewTimer(nextWait())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			if !cloudmode.Configured() {
-				continue
+		case <-timer.C:
+			if cloudmode.Configured() {
+				cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				if _, err := SyncCloudNow(cctx); err != nil {
+					log.Printf("cloud: periodic sync: %v", err)
+				}
+				cancel()
 			}
-			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			if _, err := SyncCloudNow(cctx); err != nil {
-				log.Printf("cloud: periodic sync: %v", err)
-			}
-			cancel()
+			timer.Reset(nextWait())
 		}
 	}
 }

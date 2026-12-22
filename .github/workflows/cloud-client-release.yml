@@ -113,7 +113,7 @@ jobs:
           go test -tags nogui ./internal/provider -run TestCloudSyncAndCatalogInjection
           go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
           go test -tags nogui ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudUpdaterCheckAndDownload'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply'
 
       - name: Pack assets and cross-compile Windows exe
         if: steps.need.outputs.build == 'true'
@@ -141,8 +141,53 @@ jobs:
             go build -tags "$TAGS" -trimpath \
             -ldflags="-s -w -H windowsgui -X main.version=${VERSION}" \
             -o ../dist/magpie-cloud-windows-amd64.exe .
-          (cd ../dist && sha256sum magpie-cloud-windows-amd64.exe > SHA256SUMS)
           ls -lh rsrc_windows_amd64.syso ../dist/
+
+      - name: Build delta patch from previous release
+        if: steps.need.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 1.0.${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>/dev/null || true)"
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous release found; skipping delta generation."
+            exit 0
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          fi
+          PREV_VER="${PREV_TAG#v}"
+          mkdir -p prev
+          if ! gh release download "$PREV_TAG" --repo "${{ github.repository }}" -p "magpie-cloud-windows-amd64.exe" -D prev; then
+            echo "::warning::Could not download previous release ${PREV_TAG}; skipping delta generation."
+            exit 0
+          fi
+          ASSET="magpie-cloud-windows-amd64.exe"
+          PATCH="${ASSET}.from-${PREV_VER}.zst"
+          OLD_FILE="prev/${ASSET}"
+          NEW_FILE="dist/${ASSET}"
+          WIN="$(python3 -c "import os; n=max(os.path.getsize('${OLD_FILE}'), os.path.getsize('${NEW_FILE}')); print(max(27, n.bit_length()))")"
+          echo "Generating delta ${PREV_VER} -> ${VERSION} (window=${WIN})"
+          zstd -q -f -19 --long="${WIN}" -T1 --patch-from="${OLD_FILE}" "${NEW_FILE}" -o "dist/${PATCH}"
+          # Round-trip verify before listing in DELTAS.json
+          zstd -d -q -f --long="${WIN}" --patch-from="${OLD_FILE}" "dist/${PATCH}" -o prev/verify.exe
+          BASE_SUM="$(sha256sum "${OLD_FILE}" | awk '{print $1}')"
+          TARGET_SUM="$(sha256sum "${NEW_FILE}" | awk '{print $1}')"
+          VERIFY_SUM="$(sha256sum prev/verify.exe | awk '{print $1}')"
+          if [ "$VERIFY_SUM" != "$TARGET_SUM" ]; then
+            echo "::warning::Delta round-trip checksum mismatch; skipping delta patch."
+            rm -f "dist/${PATCH}"
+            exit 0
+          fi
+          PATCH_SIZE="$(stat -c%s "dist/${PATCH}")"
+          python3 -c "
+          import json
+          m = {'version': '${VERSION}', 'patches': [{'asset': '${ASSET}', 'from': '${PREV_VER}', 'file': '${PATCH}', 'base': '${BASE_SUM}', 'target': '${TARGET_SUM}', 'size': ${PATCH_SIZE}}]}
+          open('dist/DELTAS.json', 'w').write(json.dumps(m, indent=2) + '\n')
+          "
+          ls -lh "dist/${PATCH}" dist/DELTAS.json
 
       - name: Publish GitHub Release
         if: steps.need.outputs.build == 'true'
@@ -152,6 +197,8 @@ jobs:
           UP_SHORT: ${{ steps.upstream.outputs.short }}
           SELF_SHA: ${{ steps.upstream.outputs.self }}
         run: |
+          (cd dist && rm -f SHA256SUMS && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
           cat > release-notes.md <<EOF
           Cloud-only Magpie Windows client **v${VERSION}** (no local gateway, direct-to-cloud agent wiring).
 
@@ -161,9 +208,12 @@ jobs:
 
           Update directly inside Magpie: **Settings → About → Version → Check**.
           EOF
+          ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
+          if [ -f dist/DELTAS.json ]; then
+            ASSETS+=(dist/DELTAS.json dist/*.zst)
+          fi
           gh release create "v${VERSION}" \
-            dist/magpie-cloud-windows-amd64.exe \
-            dist/SHA256SUMS \
+            "${ASSETS[@]}" \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "v${VERSION}" \

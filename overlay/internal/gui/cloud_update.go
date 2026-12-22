@@ -15,11 +15,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/ghtoken"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/update"
+	"github.com/yetone/magpie/internal/update/delta"
 )
 
 const (
@@ -48,21 +50,23 @@ type cloudRelease struct {
 }
 
 type cloudUpdater struct {
-	mu       sync.Mutex
-	started  bool
-	state    string // "" | checking | latest | found | downloading | ready | error
-	latest   string
-	notes    string
-	pageURL  string
-	assetURL string
-	sumsURL  string
-	size     int64
-	done     int64
-	total    int64
-	errMsg   string
-	retry    bool
-	staged   string // path to downloaded magpie.update.exe
-	asked    time.Time
+	mu        sync.Mutex
+	started   bool
+	state     string // "" | checking | latest | found | downloading | ready | error
+	latest    string
+	notes     string
+	pageURL   string
+	assetURL  string
+	sumsURL   string
+	deltasURL string
+	assets    map[string]string
+	size      int64
+	done      atomic.Int64
+	total     atomic.Int64
+	errMsg    string
+	retry     bool
+	staged    string // path to downloaded magpie.update.exe
+	asked     time.Time
 }
 
 func (u *cloudUpdater) start() {
@@ -110,8 +114,8 @@ func (u *cloudUpdater) json() updateJSON {
 		Notes:   u.notes,
 		URL:     u.pageURL,
 		Size:    u.size,
-		Done:    u.done,
-		Total:   u.total,
+		Done:    u.done.Load(),
+		Total:   u.total.Load(),
 		Error:   u.errMsg,
 		Retry:   u.retry,
 		Run:     runStarted,
@@ -198,14 +202,18 @@ func (u *cloudUpdater) runCheck() {
 		return
 	}
 
-	var assetURL, sumsURL string
+	var assetURL, sumsURL, deltasURL string
 	var assetSize int64
+	assetMap := make(map[string]string, len(rel.Assets))
 	for _, a := range rel.Assets {
+		assetMap[a.Name] = a.BrowserDownloadURL
 		switch a.Name {
 		case cloudReleaseAsset:
 			assetURL, assetSize = a.BrowserDownloadURL, a.Size
 		case cloudSumsAsset:
 			sumsURL = a.BrowserDownloadURL
+		case delta.ManifestName:
+			deltasURL = a.BrowserDownloadURL
 		}
 	}
 
@@ -216,6 +224,8 @@ func (u *cloudUpdater) runCheck() {
 	u.pageURL = rel.HTMLURL
 	u.assetURL = assetURL
 	u.sumsURL = sumsURL
+	u.deltasURL = deltasURL
+	u.assets = assetMap
 	u.size = assetSize
 	u.errMsg = ""
 	u.retry = false
@@ -244,8 +254,14 @@ func (u *cloudUpdater) download() {
 		u.mu.Unlock()
 		return
 	}
-	assetURL, sumsURL, expectedSize := u.assetURL, u.sumsURL, u.size
-	u.state, u.done, u.total, u.errMsg, u.retry, u.staged = "downloading", 0, expectedSize, "", false, ""
+	assetURL, sumsURL, deltasURL, expectedSize := u.assetURL, u.sumsURL, u.deltasURL, u.size
+	assetMap := make(map[string]string, len(u.assets))
+	for k, v := range u.assets {
+		assetMap[k] = v
+	}
+	u.state, u.errMsg, u.retry, u.staged = "downloading", "", false, ""
+	u.done.Store(0)
+	u.total.Store(expectedSize)
 	u.mu.Unlock()
 
 	go func() {
@@ -278,13 +294,32 @@ func (u *cloudUpdater) download() {
 			u.setErr(fmt.Sprintf("SHA256SUMS download failed (%d): %v", sumsResp.StatusCode, err), true)
 			return
 		}
-		wantSum := parseChecksumFor(string(sumsBody), cloudReleaseAsset)
+		sumsText := string(sumsBody)
+		wantSum := parseChecksumFor(sumsText, cloudReleaseAsset)
 		if wantSum == "" {
 			u.setErr("SHA256SUMS does not contain "+cloudReleaseAsset, true)
 			return
 		}
 
-		// 2. Download binary with progress and verify SHA-256.
+		// 2. Try delta patch first (typically ~3-6 MB instead of ~118 MB);
+		// fall back seamlessly to the full binary on any mismatch or error.
+		if deltasURL != "" {
+			if err := u.tryDelta(client, exe, tmpPath, deltasURL, assetMap, sumsText, wantSum); err == nil {
+				u.mu.Lock()
+				u.staged = tmpPath
+				u.state = "ready"
+				u.errMsg = ""
+				u.mu.Unlock()
+				return
+			} else {
+				log.Printf("cloud update: delta skipped (%v); falling back to full download", err)
+				_ = os.Remove(tmpPath)
+				u.done.Store(0)
+				u.total.Store(expectedSize)
+			}
+		}
+
+		// 3. Download full binary with lock-free progress and verify SHA-256.
 		binReq, err := cloudGHRequest(context.Background(), http.MethodGet, assetURL, "")
 		if err != nil {
 			u.setErr(err.Error(), true)
@@ -301,9 +336,7 @@ func (u *cloudUpdater) download() {
 			return
 		}
 		if binResp.ContentLength > 0 {
-			u.mu.Lock()
-			u.total = binResp.ContentLength
-			u.mu.Unlock()
+			u.total.Store(binResp.ContentLength)
 		}
 
 		f, err := os.Create(tmpPath)
@@ -313,7 +346,7 @@ func (u *cloudUpdater) download() {
 		}
 		h := sha256.New()
 		mw := io.MultiWriter(f, h)
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, 256*1024)
 		var written int64
 		for {
 			n, rerr := binResp.Body.Read(buf)
@@ -325,9 +358,7 @@ func (u *cloudUpdater) download() {
 					return
 				}
 				written += int64(n)
-				u.mu.Lock()
-				u.done = written
-				u.mu.Unlock()
+				u.done.Store(written)
 			}
 			if rerr == io.EOF {
 				break
@@ -357,6 +388,129 @@ func (u *cloudUpdater) download() {
 		u.errMsg = ""
 		u.mu.Unlock()
 	}()
+}
+
+func (u *cloudUpdater) tryDelta(client *http.Client, exe, tmpPath, deltasURL string, assetMap map[string]string, sumsText, wantTargetSum string) error {
+	wantManifestSum := parseChecksumFor(sumsText, delta.ManifestName)
+	if wantManifestSum == "" {
+		return errors.New("DELTAS.json not listed in SHA256SUMS")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	req, err := cloudGHRequest(ctx, http.MethodGet, deltasURL, "")
+	if err != nil {
+		cancel()
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		cancel()
+		return err
+	}
+	mb, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	cancel()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("DELTAS.json fetch failed (%d): %v", resp.StatusCode, err)
+	}
+	msum := sha256.Sum256(mb)
+	if !strings.EqualFold(hex.EncodeToString(msum[:]), wantManifestSum) {
+		return errors.New("DELTAS.json checksum mismatch")
+	}
+	var m delta.Manifest
+	if err := json.Unmarshal(mb, &m); err != nil {
+		return err
+	}
+	baseBytes, err := os.ReadFile(exe)
+	if err != nil {
+		return err
+	}
+	bsum := sha256.Sum256(baseBytes)
+	baseHex := hex.EncodeToString(bsum[:])
+	p, ok := m.Find(cloudReleaseAsset, baseHex)
+	if !ok || p.Tree {
+		return errors.New("no matching delta patch for current binary")
+	}
+	if !strings.EqualFold(p.Target, wantTargetSum) {
+		return errors.New("delta target checksum mismatch")
+	}
+	wantPatchSum := parseChecksumFor(sumsText, p.File)
+	if wantPatchSum == "" {
+		return fmt.Errorf("patch %s not listed in SHA256SUMS", p.File)
+	}
+	patchURL := assetMap[p.File]
+	if patchURL == "" {
+		return fmt.Errorf("patch asset %s missing URL", p.File)
+	}
+
+	preq, err := cloudGHRequest(context.Background(), http.MethodGet, patchURL, "")
+	if err != nil {
+		return err
+	}
+	presp, err := client.Do(preq)
+	if err != nil {
+		return err
+	}
+	defer presp.Body.Close()
+	if presp.StatusCode != http.StatusOK {
+		return fmt.Errorf("patch download answered %d", presp.StatusCode)
+	}
+	if p.Size > 0 {
+		u.total.Store(p.Size)
+	} else if presp.ContentLength > 0 {
+		u.total.Store(presp.ContentLength)
+	}
+	patchFile, err := os.CreateTemp(filepath.Dir(tmpPath), "magpie-patch-*.zst")
+	if err != nil {
+		return err
+	}
+	patchPath := patchFile.Name()
+	defer func() {
+		patchFile.Close()
+		_ = os.Remove(patchPath)
+	}()
+	ph := sha256.New()
+	mw := io.MultiWriter(patchFile, ph)
+	buf := make([]byte, 128*1024)
+	var written int64
+	for {
+		n, rerr := presp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := mw.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			written += int64(n)
+			u.done.Store(written)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if !strings.EqualFold(hex.EncodeToString(ph.Sum(nil)), wantPatchSum) {
+		return errors.New("patch SHA-256 verification failed")
+	}
+	if _, err := patchFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+	oh := sha256.New()
+	if err := delta.Apply(baseBytes, patchFile, io.MultiWriter(out, oh)); err != nil {
+		out.Close()
+		return fmt.Errorf("delta apply: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if !strings.EqualFold(hex.EncodeToString(oh.Sum(nil)), wantTargetSum) {
+		return errors.New("reconstructed binary SHA-256 mismatch")
+	}
+	return nil
 }
 
 func parseChecksumFor(sums, name string) string {

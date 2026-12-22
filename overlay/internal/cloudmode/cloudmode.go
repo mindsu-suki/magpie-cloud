@@ -87,10 +87,32 @@ var (
 	lastError atomic.Value // string
 	// lastSync holds UnixNano of the last successful catalog sync.
 	lastSync atomic.Int64
+	// lastActive holds UnixNano of the most recent user/UI API activity.
+	lastActive atomic.Int64
 )
 
 func init() {
 	lastError.Store("")
+	lastActive.Store(time.Now().UnixNano())
+}
+
+// MarkActive records recent UI activity so background cloud sync stays responsive
+// while active and backs off when the window is idle/hidden.
+func MarkActive() {
+	lastActive.Store(time.Now().UnixNano())
+}
+
+// IdleFor returns how long has passed since MarkActive was last called.
+func IdleFor() time.Duration {
+	ns := lastActive.Load()
+	if ns <= 0 {
+		return 0
+	}
+	d := time.Since(time.Unix(0, ns))
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 // SetHealth updates the cached runtime connectivity state shown in the UI.
@@ -354,25 +376,29 @@ func allowPlainHTTP(host string) bool {
 	return false
 }
 
-// HTTPClient returns an HTTP client for cloud requests. It deliberately does
-// not send Origin or Sec-Fetch-* headers so Magpie's admin API and web guard
-// accept calls from the desktop backend.
+// sharedTransport is reused across all cloud HTTP clients so TLS and HTTP/2
+// connections stay pooled instead of re-handshaking on every poll.
+var sharedTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+	ForceAttemptHTTP2:     true,
+}
+
+// HTTPClient returns an HTTP client for cloud requests sharing the pooled
+// HTTP/2 transport. It deliberately does not send Origin or Sec-Fetch-* headers
+// so Magpie's admin API and web guard accept calls from the desktop backend.
 func HTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: time.Second,
-			ForceAttemptHTTP2:     true,
-		},
+		Timeout:   timeout,
+		Transport: sharedTransport,
 	}
 }
 

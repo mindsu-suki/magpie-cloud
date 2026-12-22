@@ -25,7 +25,9 @@ const (
 	cloudLibraryPath   = "/v1/magpie/library"
 	cloudLibraryMax    = 48 << 20
 	cloudLibraryWait   = 60 * time.Second
-	cloudLibraryEvery  = 60 * time.Second
+	cloudLibraryEvery     = 60 * time.Second
+	cloudLibraryIdleEvery = 5 * time.Minute
+	cloudLibraryIdleAfter = 3 * time.Minute
 )
 
 func cloudHostName(baseURL string) string {
@@ -140,14 +142,21 @@ func KeepCloudLibrarySynced(ctx context.Context) {
 		cancel()
 	}
 	syncIfNeeded()
-	t := time.NewTicker(cloudLibraryEvery)
-	defer t.Stop()
+	nextWait := func() time.Duration {
+		if cloudmode.IdleFor() >= cloudLibraryIdleAfter {
+			return cloudLibraryIdleEvery
+		}
+		return cloudLibraryEvery
+	}
+	timer := time.NewTimer(nextWait())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-timer.C:
 			syncIfNeeded()
+			timer.Reset(nextWait())
 		}
 	}
 }

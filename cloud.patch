@@ -592,24 +592,26 @@ index 5f29631..93b5b72 100644
 +  );
 +}
 diff --git a/internal/gui/backend.go b/internal/gui/backend.go
-index 07a6ad6..555d28d 100644
+index 07a6ad6..14cfe33 100644
 --- a/internal/gui/backend.go
 +++ b/internal/gui/backend.go
-@@ -13,6 +13,7 @@ import (
+@@ -13,6 +13,8 @@ import (
  	"github.com/yetone/magpie/internal/egress"
  	"github.com/yetone/magpie/internal/filememo"
  	"github.com/yetone/magpie/internal/gateway"
 +	"github.com/yetone/magpie/internal/library"
++	"github.com/yetone/magpie/internal/plugin"
  	"github.com/yetone/magpie/internal/provider"
  	"github.com/yetone/magpie/internal/usage"
  )
-@@ -47,6 +48,14 @@ func StopServing() { stopServing() }
+@@ -47,6 +49,15 @@ func StopServing() { stopServing() }
  // running from before an update, a magpie serve in a terminal), and the
  // model lists kept warm.
  func startBackend() (gw *gateway.Server) {
 +	if CloudOnly {
 +		// Cloud-only client: never bind a local gateway port, never start Bun
 +		// plugin hosts, never poll vendors or run local check-ins/memory jobs.
++		plugin.DisableHost.Store(true)
 +		go provider.KeepCloudSynced(backendCtx)
 +		go library.KeepCloudLibrarySynced(backendCtx)
 +		go agent.SyncCatalog()
@@ -618,7 +620,7 @@ index 07a6ad6..555d28d 100644
  	gateway.Window = true // the routing this process serves is shown on its page
  	// a reading made here while another magpie serves (a Usage refresh
  	// beside `magpie serve`) is told to that one, where its rests are
-@@ -162,6 +171,9 @@ func serveGateway() *gateway.Server {
+@@ -162,6 +173,9 @@ func serveGateway() *gateway.Server {
  }
  
  func serveGatewayLocked() *gateway.Server {
@@ -654,6 +656,26 @@ index bde5262..7f9aea9 100644
  	// a page's word of the user's input, which a restart by itself waits
  	// for to end (inUseAt); open: a dialog is open
  	mux.HandleFunc("POST /api/update/using", func(rw http.ResponseWriter, r *http.Request) {
+diff --git a/internal/plugin/host.go b/internal/plugin/host.go
+index 7d155c0..ae74f1d 100644
+--- a/internal/plugin/host.go
++++ b/internal/plugin/host.go
+@@ -1377,7 +1377,15 @@ func staleStop() {
+ 	hostMu.Unlock()
+ }
+ 
++// DisableHost prevents start from launching a local Bun plugin host.
++// Cloud-only desktop builds set this to avoid spawning an unused magpie-bun
++// child process (~86 MB private memory).
++var DisableHost atomic.Bool
++
+ func start(ctx context.Context) (*host, error) {
++	if DisableHost.Load() {
++		return nil, errors.New("plugin host is disabled in cloud-only mode")
++	}
+ 	bun, err := hostBun(ctx)
+ 	if err != nil {
+ 		return nil, err
 diff --git a/internal/provider/group.go b/internal/provider/group.go
 index 5bdee6e..16a751c 100644
 --- a/internal/provider/group.go

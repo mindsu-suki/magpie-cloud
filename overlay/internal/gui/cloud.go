@@ -34,9 +34,17 @@ type cloudCacheEntry struct {
 	expires     time.Time
 }
 
+type cloudFlight struct {
+	wg  sync.WaitGroup
+	res cloudCacheEntry
+	err error
+}
+
 type cloudProxyState struct {
 	mu           sync.Mutex
 	cache        map[string]cloudCacheEntry
+	cacheGen     uint64
+	flights      map[string]*cloudFlight
 	webURL       string
 	webKey       string
 	webBasicUser string
@@ -45,13 +53,43 @@ type cloudProxyState struct {
 }
 
 var cloudState = &cloudProxyState{
-	cache: make(map[string]cloudCacheEntry),
+	cache:   make(map[string]cloudCacheEntry),
+	flights: make(map[string]*cloudFlight),
 }
 
 func (s *cloudProxyState) clearCache() {
 	s.mu.Lock()
 	s.cache = make(map[string]cloudCacheEntry)
+	s.cacheGen++
 	s.mu.Unlock()
+}
+
+func (s *cloudProxyState) gen() uint64 {
+	s.mu.Lock()
+	g := s.cacheGen
+	s.mu.Unlock()
+	return g
+}
+
+func (s *cloudProxyState) doCoalesced(key string, fn func() (cloudCacheEntry, error)) (cloudCacheEntry, error) {
+	s.mu.Lock()
+	if f, ok := s.flights[key]; ok {
+		s.mu.Unlock()
+		f.wg.Wait()
+		return f.res, f.err
+	}
+	f := &cloudFlight{}
+	f.wg.Add(1)
+	s.flights[key] = f
+	s.mu.Unlock()
+
+	f.res, f.err = fn()
+
+	s.mu.Lock()
+	delete(s.flights, key)
+	s.mu.Unlock()
+	f.wg.Done()
+	return f.res, f.err
 }
 
 func (s *cloudProxyState) resetWebSession() {
@@ -71,9 +109,12 @@ func (s *cloudProxyState) getCached(key string) (cloudCacheEntry, bool) {
 	return e, true
 }
 
-func (s *cloudProxyState) putCached(key string, e cloudCacheEntry) {
+func (s *cloudProxyState) putCachedIfGen(key string, gen uint64, e cloudCacheEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cacheGen != gen {
+		return
+	}
 	if len(s.cache) > 64 {
 		now := time.Now()
 		for k, v := range s.cache {
@@ -679,6 +720,9 @@ func cloudProxy(next http.Handler) http.Handler {
 			next.ServeHTTP(rw, r)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/page-away" && r.URL.Path != "/api/cloud" {
+			cloudmode.MarkActive()
+		}
 		rt, ok := matchCloudRoute(r.Method, r.URL.Path)
 		if !ok {
 			next.ServeHTTP(rw, r)
@@ -741,6 +785,76 @@ func cloudProxy(next http.Handler) http.Handler {
 				_, _ = rw.Write(e.body)
 				return
 			}
+			// Coalesce concurrent cache misses so opening Usage/Quotas/Providers
+			// does not fan out duplicate 300KB-1MB requests to the cloud server.
+			e, ferr := cloudState.doCoalesced(cacheKey, func() (cloudCacheEntry, error) {
+				if hit, ok := cloudState.getCached(cacheKey); ok {
+					return hit, nil
+				}
+				startGen := cloudState.gen()
+				targetURL := cfg.URL + rt.target
+				if r.URL.RawQuery != "" {
+					targetURL += "?" + r.URL.RawQuery
+				}
+				// Use a detached timeout so one cancelled caller doesn't abort
+				// other coalesced callers waiting on the same response.
+				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer cancel()
+				outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+				if err != nil {
+					return cloudCacheEntry{}, err
+				}
+				outReq.Header.Set("Authorization", "Bearer "+cfg.EffectiveAdminKey())
+				outReq.Header.Set("Accept", "application/json")
+				resp, err := client.Do(outReq)
+				if err != nil {
+					cloudmode.SetHealth(false, err.Error())
+					return cloudCacheEntry{status: http.StatusBadGateway, contentType: "application/json"}, err
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+				if err != nil {
+					return cloudCacheEntry{}, err
+				}
+				ct := resp.Header.Get("Content-Type")
+				if ct == "" {
+					ct = "application/json"
+				}
+				if resp.StatusCode == http.StatusOK {
+					cloudmode.SetHealth(true, "")
+					if rt.unwrapData {
+						body = unwrapJSONData(body)
+					}
+					if rt.rewriteGW {
+						body = rewriteCloudGatewayJSON(body, cfg.URL)
+					}
+					entry := cloudCacheEntry{
+						status:      resp.StatusCode,
+						contentType: ct,
+						body:        body,
+						expires:     time.Now().Add(rt.cacheTTL),
+					}
+					cloudState.putCachedIfGen(cacheKey, startGen, entry)
+					return entry, nil
+				}
+				return cloudCacheEntry{status: resp.StatusCode, contentType: ct, body: body}, nil
+			})
+			if ferr != nil {
+				if e.status == http.StatusBadGateway {
+					rw.Header().Set("Content-Type", "application/json")
+					rw.WriteHeader(http.StatusBadGateway)
+					_ = json.NewEncoder(rw).Encode(map[string]any{"error": "云端请求失败: " + ferr.Error()})
+					return
+				}
+				fail(rw, ferr)
+				return
+			}
+			if e.contentType != "" {
+				rw.Header().Set("Content-Type", e.contentType)
+			}
+			rw.WriteHeader(e.status)
+			_, _ = rw.Write(e.body)
+			return
 		}
 
 		targetURL := cfg.URL + rt.target
@@ -792,14 +906,6 @@ func cloudProxy(next http.Handler) http.Handler {
 			}
 			if rt.rewriteGW {
 				body = rewriteCloudGatewayJSON(body, cfg.URL)
-			}
-			if r.Method == http.MethodGet && rt.cacheTTL > 0 {
-				cloudState.putCached(cacheKey, cloudCacheEntry{
-					status:      resp.StatusCode,
-					contentType: ct,
-					body:        body,
-					expires:     time.Now().Add(rt.cacheTTL),
-				})
 			}
 		}
 		if rt.isWrite {
@@ -888,6 +994,10 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 // onto the local GET /api/library JSON so local agents, hooks, env, subagents,
 // commands, rules, plugins, and projects remain intact.
 func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte) ([]byte, bool) {
+	// Skip full JSON parsing for small sub-route responses that don't carry a library view.
+	if !bytes.Contains(cloudBody, []byte(`"instructions"`)) {
+		return nil, false
+	}
 	var cloudObj map[string]json.RawMessage
 	if err := json.Unmarshal(cloudBody, &cloudObj); err != nil || cloudObj == nil {
 		return nil, false
