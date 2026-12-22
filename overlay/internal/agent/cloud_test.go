@@ -2,6 +2,7 @@ package agent
 
 import (
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/cloudmode"
 	"github.com/yetone/magpie/internal/gateway"
@@ -47,5 +48,23 @@ func TestCloudDirectAgentWiring(t *testing.T) {
 	}
 	if got := ClientKeyAt("https://evil.example.com/v1"); got == "sk-agent-xyz" {
 		t.Fatalf("ClientKeyAt must never leak cloud key to another host")
+	}
+
+	// Cloud-only mode skips local-gateway-only proxy / lastSeen drift checks.
+	a := &Agent{
+		ID:   "codex",
+		Name: "Codex",
+		viaProxy: func() (bool, bool, string, string) {
+			return false, true, "http://127.0.0.1:7890", "HTTP_PROXY"
+		},
+		Answered: func(time.Time) (time.Time, string, string) {
+			return time.Now(), "https://api.example.com", "200 OK"
+		},
+	}
+	if d := a.proxied(Field{Key: "model"}, "gpt-5"); d != nil {
+		t.Fatalf("proxied must be nil in cloud mode, got %+v", d)
+	}
+	if d := a.answeredElsewhere(Field{Key: "model"}, "gpt-5", time.Now().Add(-time.Minute)); d != nil {
+		t.Fatalf("answeredElsewhere must be nil in cloud mode, got %+v", d)
 	}
 }

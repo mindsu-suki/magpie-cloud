@@ -2,6 +2,7 @@ package gui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -219,5 +220,44 @@ func TestCloudLibraryMerge(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/library/hooks/save", bytes.NewBufferString(`{}`)))
 	if rec.Code != http.StatusTeapot {
 		t.Fatalf("expected /api/library/hooks/save to stay local, got %d", rec.Code)
+	}
+}
+
+func TestCloudWebProxy404Message(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/hello" {
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "web-secret-key-12345", Path: "/"})
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<html><head><title>404 Not Found</title></head><body><hr><center>nginx</center></body></html>"))
+	}))
+	defer srv.Close()
+
+	if err := probeWebKey(context.Background(), srv.URL, "web-secret-key-12345"); err == nil || !strings.Contains(err.Error(), "location /api/") {
+		t.Fatalf("probeWebKey should detect nginx 404 on /api/state, got %v", err)
+	}
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin", WebKey: "web-secret-key-12345"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+
+	h := cloudProxy(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	for _, p := range []string{"/api/library", "/api/memory"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "cloud_web_proxy_404") {
+			t.Fatalf("%s expected 502 cloud_web_proxy_404, got code=%d body=%s", p, rec.Code, rec.Body.String())
+		}
 	}
 }

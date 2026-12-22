@@ -298,6 +298,25 @@ func cloudRoutes(mux *http.ServeMux) {
 	})
 }
 
+const cloudWebProxy404Msg = "云端反向代理只放行了 /api/hello，未将 /api/* 转发到 magpie web（收到 404）— 请在 nginx 中将 location /api/ 代理到 magpie web 端口（如 3430）"
+
+func isProxyNotFound(status int, ct string, body []byte) bool {
+	if status != http.StatusNotFound {
+		return false
+	}
+	trimmed := bytes.ToLower(bytes.TrimSpace(body))
+	return strings.Contains(strings.ToLower(ct), "text/html") || bytes.HasPrefix(trimmed, []byte("<"))
+}
+
+func writeProxy404(rw http.ResponseWriter) {
+	rw.Header().Set("Content-Type", "application/json")
+	rw.WriteHeader(http.StatusBadGateway)
+	_ = json.NewEncoder(rw).Encode(map[string]any{
+		"code":  "cloud_web_proxy_404",
+		"error": cloudWebProxy404Msg,
+	})
+}
+
 func probeWebKey(ctx context.Context, baseURL, webKey string) error {
 	cookies, err := exchangeWebCookie(ctx, baseURL, webKey)
 	if err != nil {
@@ -305,6 +324,27 @@ func probeWebKey(ctx context.Context, baseURL, webKey string) error {
 	}
 	if len(cookies) == 0 {
 		return errors.New("cloud web page did not set a sign-in cookie")
+	}
+	cl := cloudmode.HTTPClient(10 * time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/state", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errors.New("cloud rejected MAGPIE_WEB_KEY")
+	}
+	if isProxyNotFound(resp.StatusCode, resp.Header.Get("Content-Type"), snippet) {
+		return errors.New(cloudWebProxy404Msg)
 	}
 	return nil
 }
@@ -739,6 +779,10 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 	if ct == "" {
 		ct = "application/json"
 	}
+	if isProxyNotFound(resp.StatusCode, ct, body) {
+		writeProxy404(rw)
+		return
+	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(ct, "json") {
 		if merged, ok := mergeCloudLibraryView(r, next, body); ok {
 			rw.Header().Set("Content-Type", "application/json")
@@ -834,7 +878,22 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 	}
 	defer resp.Body.Close()
 
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
+	ct := resp.Header.Get("Content-Type")
+	if resp.StatusCode == http.StatusNotFound {
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if isProxyNotFound(resp.StatusCode, ct, peek) {
+			writeProxy404(rw)
+			return
+		}
+		if ct != "" {
+			rw.Header().Set("Content-Type", ct)
+		}
+		rw.WriteHeader(resp.StatusCode)
+		_, _ = rw.Write(peek)
+		_, _ = io.Copy(rw, resp.Body)
+		return
+	}
+	if ct != "" {
 		rw.Header().Set("Content-Type", ct)
 	}
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {

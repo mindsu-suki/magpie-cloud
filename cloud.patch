@@ -19,6 +19,27 @@ index 6bc604c..d910b07 100644
  
  // skey is a stash key of this computer's Alma ("alma.takeout") as this
  // side's.
+diff --git a/internal/agent/applied.go b/internal/agent/applied.go
+index 6442e2d..5124313 100644
+--- a/internal/agent/applied.go
++++ b/internal/agent/applied.go
+@@ -15,6 +15,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/filememo"
+ 	"github.com/yetone/magpie/internal/gateway"
+ 	"github.com/yetone/magpie/internal/lastgood"
+@@ -318,7 +319,7 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
+ 			return d
+ 		}
+ 	}
+-	if a.LastUsed != nil && onMagpie {
++	if a.LastUsed != nil && onMagpie && !cloudmode.IsTarget(gateway.URL()) {
+ 		if used := a.LastUsed(); bypassed(used, rec.At, lastSeen(a.ID)) {
+ 			return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
+ 				Detail: a.Name + " was used at " + used.Format("15:04") + " but none of its requests reached magpie — one started before magpie set it up still runs on its old config: restart it"}
 diff --git a/internal/agent/gatewaykey.go b/internal/agent/gatewaykey.go
 index ce84aa8..0a26c2c 100644
 --- a/internal/agent/gatewaykey.go
@@ -121,7 +142,7 @@ index ce84aa8..0a26c2c 100644
  		return true
  	}
 diff --git a/internal/agent/reach.go b/internal/agent/reach.go
-index beec4f8..c8baf4e 100644
+index beec4f8..ea547e6 100644
 --- a/internal/agent/reach.go
 +++ b/internal/agent/reach.go
 @@ -2,6 +2,7 @@ package agent
@@ -160,6 +181,25 @@ index beec4f8..c8baf4e 100644
  	c := &http.Client{Timeout: 3 * time.Second}
  	u, nonce := selfAsk(base)
  	res, err := c.Get(u)
+@@ -454,7 +469,7 @@ func wslMovedFrom(base string) (to, name string) {
+ // through a proxy that doesn't pass them on to it, while the gateway
+ // answers here; nil when they get there, or it isn't known yet.
+ func (a *Agent) proxied(on Field, now string) *Drift {
+-	if a.viaProxy == nil {
++	if a.viaProxy == nil || cloudmode.IsTarget(gateway.URL()) {
+ 		return nil
+ 	}
+ 	// with no proxy in the way, nothing is tried; with one, both are asked
+@@ -481,6 +496,9 @@ func (a *Agent) proxied(on Field, now string) *Drift {
+ // answeredWithin, so one seen in that stretch before the answer may have
+ // been it.
+ func (a *Agent) answeredElsewhere(on Field, now string, applied time.Time) *Drift {
++	if cloudmode.IsTarget(gateway.URL()) {
++		return nil
++	}
+ 	at, to, status := a.Answered(applied)
+ 	if at.IsZero() || !at.After(started) || !at.After(applied) {
+ 		return nil
 diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
 index 2acf665..ee56df7 100644
 --- a/internal/gateway/gateway.go

@@ -113,7 +113,7 @@ jobs:
           go test -tags nogui ./internal/provider -run TestCloudSyncAndCatalogInjection
           go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
           go test -tags nogui ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudUpdaterCheckAndDownload'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudUpdaterCheckAndDownload'
 
       - name: Pack assets and cross-compile Windows exe
         if: steps.need.outputs.build == 'true'
