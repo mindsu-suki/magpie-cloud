@@ -63,7 +63,7 @@ jobs:
           UP_SHORT: ${{ steps.upstream.outputs.short }}
           SELF_SHA: ${{ steps.upstream.outputs.self }}
         run: |
-          LAST_BODY="$(gh release view --json body -q .body 2>/dev/null || true)"
+          LAST_BODY="$(gh release view --repo "${{ github.repository }}" --json body -q .body 2>/dev/null || true)"
           if [ "${{ github.event_name }}" = "schedule" ] \
              && echo "$LAST_BODY" | grep -q "upstream:${UP_SHORT}" \
              && echo "$LAST_BODY" | grep -q "patch:${SELF_SHA}"; then
@@ -158,6 +158,8 @@ jobs:
           gh release create "v${VERSION}" \
             dist/magpie-cloud-windows-amd64.exe \
             dist/SHA256SUMS \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
             --title "v${VERSION}" \
             --notes-file release-notes.md \
             --latest
