@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -52,8 +53,12 @@ func TestCloudUpdaterCheckAndDownload(t *testing.T) {
 	u := &cloudUpdater{}
 	u.runCheck()
 	j := u.json()
-	if j.State != "found" || j.Latest != "9.9.9" {
-		t.Fatalf("expected state=found latest=9.9.9, got %+v", j)
+	wantState := "found"
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		wantState = "available"
+	}
+	if j.State != wantState || j.Latest != "9.9.9" {
+		t.Fatalf("expected state=%s latest=9.9.9, got %+v", wantState, j)
 	}
 	if got := parseChecksumFor(fmt.Sprintf("%s  %s\n", hexSum, cloudReleaseAsset), cloudReleaseAsset); got != hexSum {
 		t.Fatalf("parseChecksumFor mismatch: got %q want %q", got, hexSum)
