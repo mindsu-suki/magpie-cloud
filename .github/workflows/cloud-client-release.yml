@@ -106,12 +106,14 @@ jobs:
       - name: Run cloud-mode unit tests
         if: steps.need.outputs.build == 'true'
         working-directory: src
+        env:
+          CGO_ENABLED: '0'
         run: |
-          go test ./internal/cloudmode
-          go test ./internal/provider -run TestCloudSyncAndCatalogInjection
-          go test ./internal/agent -run TestCloudDirectAgentWiring
-          go test ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
-          go test ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudUpdaterCheckAndDownload'
+          go test -tags nogui ./internal/cloudmode
+          go test -tags nogui ./internal/provider -run TestCloudSyncAndCatalogInjection
+          go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
+          go test -tags nogui ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudUpdaterCheckAndDownload'
 
       - name: Pack assets and cross-compile Windows exe
         if: steps.need.outputs.build == 'true'
