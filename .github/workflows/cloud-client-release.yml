@@ -131,12 +131,18 @@ jobs:
           else
             echo "::warning::Asset packing failed; building without packedassets."
           fi
+          go run github.com/tc-hib/go-winres@v0.3.3 make \
+            --in build/windows/winres.json \
+            --arch amd64 \
+            --out rsrc \
+            --product-version "${VERSION}" \
+            --file-version "${VERSION}.0"
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
             go build -tags "$TAGS" -trimpath \
             -ldflags="-s -w -H windowsgui -X main.version=${VERSION}" \
             -o ../dist/magpie-cloud-windows-amd64.exe .
           (cd ../dist && sha256sum magpie-cloud-windows-amd64.exe > SHA256SUMS)
-          ls -lh ../dist/
+          ls -lh rsrc_windows_amd64.syso ../dist/
 
       - name: Publish GitHub Release
         if: steps.need.outputs.build == 'true'
