@@ -95,3 +95,48 @@ func TestSaveLoadAndKeys(t *testing.T) {
 		t.Fatalf("expected Configured() == false after forget")
 	}
 }
+
+func TestLoadFastPathAndPathSwitch(t *testing.T) {
+	dir1 := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir1)
+	t.Setenv("APPDATA", dir1)
+	t.Setenv("HOME", dir1)
+	if err := Save(Config{URL: "https://one.example.com", AdminKey: "sk-one"}); err != nil {
+		t.Fatalf("Save dir1: %v", err)
+	}
+	if got := TargetURL(); got != "https://one.example.com" {
+		t.Fatalf("got %q, want https://one.example.com", got)
+	}
+	// Switching config dir must immediately bypass the cached entry for dir1.
+	dir2 := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir2)
+	t.Setenv("APPDATA", dir2)
+	t.Setenv("HOME", dir2)
+	if got := TargetURL(); got != "" {
+		t.Fatalf("switching to empty dir2 returned stale %q", got)
+	}
+	if err := Save(Config{URL: "https://two.example.com", AdminKey: "sk-two"}); err != nil {
+		t.Fatalf("Save dir2: %v", err)
+	}
+	if got := TargetURL(); got != "https://two.example.com" {
+		t.Fatalf("got %q, want https://two.example.com", got)
+	}
+	if Transport() == nil {
+		t.Fatalf("Transport() must return shared pooled transport")
+	}
+}
+
+func BenchmarkLoadCached(b *testing.B) {
+	dir := b.TempDir()
+	b.Setenv("XDG_CONFIG_HOME", dir)
+	b.Setenv("APPDATA", dir)
+	b.Setenv("HOME", dir)
+	if err := Save(Config{URL: "https://bench.example.com", AdminKey: "sk-admin", AgentKey: "sk-agent"}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = Load()
+	}
+}

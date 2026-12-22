@@ -1,14 +1,11 @@
-name: Cloud Client Release
+name: Cloud Client Release (Perf Branch)
 
 on:
   push:
     branches:
-      - main
+      - perf-client
     paths-ignore:
       - 'README.md'
-  schedule:
-    # Check upstream yetone/magpie daily at 03:00 UTC (11:00 CST)
-    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -20,7 +17,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cloud-client-release
+  group: cloud-client-release-perf
   cancel-in-progress: false
 
 jobs:
@@ -110,16 +107,23 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go test -tags nogui ./internal/cloudmode
-          go test -tags nogui ./internal/provider -run TestCloudSyncAndCatalogInjection
+          go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
+          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply'
           go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
-          go test -tags nogui ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply'
+          go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
+
+      - name: Split core and plugin i18n assets by language
+        if: steps.need.outputs.build == 'true'
+        run: |
+          node self/scripts/split-i18n.mjs src/internal/gui/assets --verify
 
       - name: Pack assets and cross-compile Windows exe
         if: steps.need.outputs.build == 'true'
         working-directory: src
         env:
-          VERSION: 1.0.${{ github.run_number }}
+          PE_VERSION: 1.0.${{ github.run_number }}
+          VERSION: 1.0.${{ github.run_number }}-perf
         run: |
           mkdir -p ../dist
           TAGS="production grpcnotrace"
@@ -135,19 +139,19 @@ jobs:
             --in build/windows/winres.json \
             --arch amd64 \
             --out rsrc \
-            --product-version "${VERSION}" \
-            --file-version "${VERSION}.0"
+            --product-version "${PE_VERSION}" \
+            --file-version "${PE_VERSION}.0"
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
             go build -tags "$TAGS" -trimpath \
             -ldflags="-s -w -H windowsgui -X main.version=${VERSION}" \
             -o ../dist/magpie-cloud-windows-amd64.exe .
           ls -lh rsrc_windows_amd64.syso ../dist/
 
-      - name: Build delta patch from previous release
+      - name: Build delta patch from previous latest release
         if: steps.need.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: 1.0.${{ github.run_number }}
+          VERSION: 1.0.${{ github.run_number }}-perf
         run: |
           set -euo pipefail
           PREV_TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>/dev/null || true)"
@@ -189,24 +193,32 @@ jobs:
           "
           ls -lh "dist/${PATCH}" dist/DELTAS.json
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Prerelease
         if: steps.need.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: 1.0.${{ github.run_number }}
+          VERSION: 1.0.${{ github.run_number }}-perf
           UP_SHORT: ${{ steps.upstream.outputs.short }}
           SELF_SHA: ${{ steps.upstream.outputs.self }}
         run: |
           (cd dist && rm -f SHA256SUMS && sha256sum * > SHA256SUMS)
           cat dist/SHA256SUMS
           cat > release-notes.md <<EOF
-          Cloud-only Magpie Windows client **v${VERSION}** (no local gateway, direct-to-cloud agent wiring).
+          Cloud-only Magpie Windows client **v${VERSION}** (performance-optimization branch \`perf-client\`, prerelease for side-by-side comparison against \`main\`).
 
           - Upstream: \`yetone/magpie\` (\`upstream:${UP_SHORT}\`)
-          - Patch repo: \`patch:${SELF_SHA}\`
+          - Patch repo: \`patch:${SELF_SHA}\` (\`perf-client\`)
           - Asset: \`magpie-cloud-windows-amd64.exe\` (verified via \`SHA256SUMS\`)
 
-          Update directly inside Magpie: **Settings → About → Version → Check**.
+          ### Optimizations over \`main\`
+          - **Build-time per-language i18n splitting** (\`scripts/split-i18n.mjs\`): splits core \`i18n.js\` (~4.2 MB) and all 6 built-in plugin \`i18n.js\` files (~2.3 MB) into \`i18n.<lang>.js\` + tiny loaders so each WebView2 window parses and keeps only the active language (English ~20 KB vs ~6.5 MB, Chinese ~1.1 MB vs ~6.5 MB).
+          - **Cloud config hot path**: lock-free \`atomic.Pointer\` cache in \`cloudmode.Load()\` with throttled \`os.Stat\` (eliminates repeated Windows filesystem syscalls on every URL/key check); exports pooled HTTP/2 \`Transport()\` with 64 KB buffers.
+          - **Cloud catalog sync & Save/Test**: parallel \`FetchCloud\`/\`ProbeCloud\` (1 wave of 3 GETs instead of serial calls; \`Save & Sync\` no longer double-fetches 6 GETs); parallel \`probeWebKey\` on \`Test\`; per-endpoint \`ETag\`/\`If-None-Match\` + raw-body SHA-256 short-circuit skips JSON unmarshal, snapshot rebuild, and disk writes when unchanged; trailing \`SyncCloudSoon\` flag avoids dropping overlapping edits.
+          - **Cloud proxy & Library merge**: singleflight on \`webCookies\` (\`/api/hello\`), parallel local+cloud \`GET /api/library\` with 5s cache & singleflight + local mutation invalidation, 60s cache + \`ETag\`/\`304\` forwarding for \`/api/icons/*\` and \`/api/library/mcp-icon/*\`, 16 MB bounded proxy cache with \`If-None-Match\` revalidation, \`json.RawMessage\` \`rewriteCloudGatewayJSON\`, pooled 32 KB buffers & selective flush in \`proxyToCloudWeb\`.
+          - **Cloud updater & reach probe**: reuses pooled HTTP/2 transport, fetches \`SHA256SUMS\` and \`DELTAS.json\` in parallel, uses 256 KB buffered disk I/O during download/delta reconstruction; \`agent/reach.go\` reuses \`cloudmode.HTTPClient\`.
+          - **Client startup, idle CPU & poll diffing** (from perf pass): lazy Windows registry follow in \`appdir/follow.go\`, \`lightweight.go\` off fast-path, \`bark_daily.go\` event-driven wait, \`library.KeepLinked\` single read per tick, and \`stampOf\` canonical-JSON diffing for Providers/Usage/Allowances/QuotaHist polls.
+
+          Note: Published as a **prerelease** so \`main\` clients' auto-updater (\`/releases/latest\`) is not affected.
           EOF
           ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
           if [ -f dist/DELTAS.json ]; then
@@ -216,6 +228,6 @@ jobs:
             "${ASSETS[@]}" \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --title "v${VERSION}" \
+            --title "v${VERSION} (perf-client)" \
             --notes-file release-notes.md \
-            --latest
+            --prerelease
