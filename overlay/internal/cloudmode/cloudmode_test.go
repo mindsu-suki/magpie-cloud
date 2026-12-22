@@ -69,6 +69,19 @@ func TestSaveLoadAndKeys(t *testing.T) {
 	if got := EffectiveAgentKey(); got != "sk-agent-test" {
 		t.Fatalf("EffectiveAgentKey = %q, want sk-agent-test", got)
 	}
+	if got := Load().EffectiveWebURL(); got != "https://api.example.com" {
+		t.Fatalf("EffectiveWebURL default = %q, want https://api.example.com", got)
+	}
+	cfg.WebURL = "https://web.example.com/?k=webkey-from-url"
+	cfg.WebBasicUser = "admin"
+	cfg.WebBasicPass = "s3cr3t"
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save web config: %v", err)
+	}
+	gotWeb := Load()
+	if gotWeb.EffectiveWebURL() != "https://web.example.com" || gotWeb.WebKey != "webkey-from-url" || gotWeb.WebBasicUser != "admin" || gotWeb.WebBasicPass != "s3cr3t" {
+		t.Fatalf("unexpected web config: %+v", gotWeb)
+	}
 	if !IsCloudKey("sk-admin-test") || !IsCloudKey("sk-agent-test") {
 		t.Fatalf("both admin and agent keys should be recognized")
 	}

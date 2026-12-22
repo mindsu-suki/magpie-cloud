@@ -241,7 +241,7 @@ func TestCloudWebProxy404Message(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := probeWebKey(context.Background(), srv.URL, "web-secret-key-12345"); err == nil || !strings.Contains(err.Error(), "location /api/") {
+	if err := probeWebKey(context.Background(), srv.URL, "", "", "web-secret-key-12345"); err == nil || !strings.Contains(err.Error(), "Web 地址") {
 		t.Fatalf("probeWebKey should detect nginx 404 on /api/state, got %v", err)
 	}
 	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin", WebKey: "web-secret-key-12345"}); err != nil {
@@ -259,5 +259,96 @@ func TestCloudWebProxy404Message(t *testing.T) {
 		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "cloud_web_proxy_404") {
 			t.Fatalf("%s expected 502 cloud_web_proxy_404, got code=%d body=%s", p, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestCloudSeparateWebURLAndBasicAuth(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	var apiSawBasic, webSawBearer bool
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
+			apiSawBasic = true
+		}
+		if r.URL.Path == "/v1/magpie/admin/providers" && r.Header.Get("Authorization") == "Bearer sk-admin-only" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"providers": []any{}, "gateway": map[string]any{"url": "http://127.0.0.1:3425"}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apiSrv.Close()
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			webSawBearer = true
+		}
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "admin" || p != "pw123" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="web"`)
+			http.Error(w, "401 Authorization Required", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/hello":
+			if r.URL.Query().Get("k") == "wk-123" {
+				http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "wk-123", Path: "/"})
+				w.WriteHeader(http.StatusSeeOther)
+				return
+			}
+			http.Error(w, "bad web key", http.StatusUnauthorized)
+		case "/api/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/memory":
+			if c, err := r.Cookie("magpie_web_3430"); err != nil || c.Value != "wk-123" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []string{"ok-basic"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer webSrv.Close()
+
+	if err := probeWebKey(context.Background(), webSrv.URL, "admin", "wrong", "wk-123"); err == nil || !strings.Contains(err.Error(), "Basic") {
+		t.Fatalf("expected Basic auth error, got %v", err)
+	}
+	if err := probeWebKey(context.Background(), webSrv.URL, "admin", "pw123", "wk-123"); err != nil {
+		t.Fatalf("probeWebKey with Basic auth failed: %v", err)
+	}
+	if err := cloudmode.Save(cloudmode.Config{
+		URL:          apiSrv.URL,
+		AdminKey:     "sk-admin-only",
+		WebURL:       webSrv.URL,
+		WebBasicUser: "admin",
+		WebBasicPass: "pw123",
+		WebKey:       "wk-123",
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+
+	h := cloudProxy(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("api/providers code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/memory", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ok-basic") {
+		t.Fatalf("api/memory code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if apiSawBasic || webSawBearer {
+		t.Fatalf("credential separation failed: apiSawBasic=%v webSawBearer=%v", apiSawBasic, webSawBearer)
 	}
 }

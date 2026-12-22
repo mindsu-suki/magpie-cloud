@@ -29,10 +29,22 @@ import (
 // Config is persisted in cloud-mode.json beside settings.json (mode 0600).
 // It is never placed in settings.json so backups and sync cannot leak secrets.
 type Config struct {
-	URL      string `json:"url"`
-	AdminKey string `json:"adminKey,omitempty"`
-	AgentKey string `json:"agentKey,omitempty"`
-	WebKey   string `json:"webKey,omitempty"`
+	URL          string `json:"url"`
+	AdminKey     string `json:"adminKey,omitempty"`
+	AgentKey     string `json:"agentKey,omitempty"`
+	WebKey       string `json:"webKey,omitempty"`
+	WebURL       string `json:"webUrl,omitempty"`
+	WebBasicUser string `json:"webBasicUser,omitempty"`
+	WebBasicPass string `json:"webBasicPass,omitempty"`
+}
+
+// EffectiveWebURL returns the cloud `magpie web` base URL: WebURL when set
+// (e.g. a separate Web domain behind Basic Auth), otherwise URL.
+func (c Config) EffectiveWebURL() string {
+	if u := strings.TrimSpace(c.WebURL); u != "" {
+		return u
+	}
+	return strings.TrimSpace(c.URL)
 }
 
 // EffectiveAgentKey returns the key written into local agent configs:
@@ -131,9 +143,13 @@ func Load() Config {
 		return Config{}
 	}
 	c.URL = normalizeQuiet(c.URL)
+	if c.WebURL != "" {
+		c.WebURL = normalizeQuiet(c.WebURL)
+	}
 	c.AdminKey = strings.TrimSpace(c.AdminKey)
 	c.AgentKey = strings.TrimSpace(c.AgentKey)
 	c.WebKey = strings.TrimSpace(c.WebKey)
+	c.WebBasicUser = strings.TrimSpace(c.WebBasicUser)
 
 	cacheMu.Lock()
 	cachePath, cacheMod, cacheSize, cacheOK, cacheCfg = p, fi.ModTime(), fi.Size(), true, c
@@ -148,6 +164,8 @@ func Save(c Config) error {
 	c.AdminKey = strings.TrimSpace(c.AdminKey)
 	c.AgentKey = strings.TrimSpace(c.AgentKey)
 	c.WebKey = strings.TrimSpace(c.WebKey)
+	c.WebURL = strings.TrimSpace(c.WebURL)
+	c.WebBasicUser = strings.TrimSpace(c.WebBasicUser)
 	if strings.TrimSpace(c.URL) == "" {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -165,6 +183,16 @@ func Save(c Config) error {
 	c.URL = norm
 	if c.WebKey == "" && webKey != "" {
 		c.WebKey = webKey
+	}
+	if c.WebURL != "" {
+		wnorm, wkey, err := NormalizeURL(c.WebURL)
+		if err != nil {
+			return fmt.Errorf("web URL: %w", err)
+		}
+		c.WebURL = wnorm
+		if c.WebKey == "" && wkey != "" {
+			c.WebKey = wkey
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err

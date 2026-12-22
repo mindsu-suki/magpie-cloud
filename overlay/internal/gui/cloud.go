@@ -35,11 +35,13 @@ type cloudCacheEntry struct {
 }
 
 type cloudProxyState struct {
-	mu      sync.Mutex
-	cache   map[string]cloudCacheEntry
-	webURL  string
-	webKey  string
-	cookies []*http.Cookie
+	mu           sync.Mutex
+	cache        map[string]cloudCacheEntry
+	webURL       string
+	webKey       string
+	webBasicUser string
+	webBasicPass string
+	cookies      []*http.Cookie
 }
 
 var cloudState = &cloudProxyState{
@@ -54,7 +56,7 @@ func (s *cloudProxyState) clearCache() {
 
 func (s *cloudProxyState) resetWebSession() {
 	s.mu.Lock()
-	s.webURL, s.webKey, s.cookies = "", "", nil
+	s.webURL, s.webKey, s.webBasicUser, s.webBasicPass, s.cookies = "", "", "", "", nil
 	s.mu.Unlock()
 }
 
@@ -86,16 +88,19 @@ func (s *cloudProxyState) putCached(key string, e cloudCacheEntry) {
 // cloudStatusJSON is returned by GET /api/cloud and POST mutations. Secrets
 // are never sent back to the page.
 type cloudStatusJSON struct {
-	CloudOnly   bool                 `json:"cloudOnly"`
-	Configured  bool                 `json:"configured"`
-	URL         string               `json:"url"`
-	HasAdminKey bool                 `json:"hasAdminKey"`
-	HasAgentKey bool                 `json:"hasAgentKey"`
-	HasWebKey   bool                 `json:"hasWebKey"`
-	OK          bool                 `json:"ok"`
-	Error       string               `json:"error,omitempty"`
-	Counts      provider.CloudCounts `json:"counts"`
-	UpdatedAt   string               `json:"updatedAt,omitempty"`
+	CloudOnly       bool                 `json:"cloudOnly"`
+	Configured      bool                 `json:"configured"`
+	URL             string               `json:"url"`
+	WebURL          string               `json:"webUrl,omitempty"`
+	WebBasicUser    string               `json:"webBasicUser,omitempty"`
+	HasWebBasicPass bool                 `json:"hasWebBasicPass"`
+	HasAdminKey     bool                 `json:"hasAdminKey"`
+	HasAgentKey     bool                 `json:"hasAgentKey"`
+	HasWebKey       bool                 `json:"hasWebKey"`
+	OK              bool                 `json:"ok"`
+	Error           string               `json:"error,omitempty"`
+	Counts          provider.CloudCounts `json:"counts"`
+	UpdatedAt       string               `json:"updatedAt,omitempty"`
 }
 
 func currentCloudStatus() cloudStatusJSON {
@@ -103,15 +108,18 @@ func currentCloudStatus() cloudStatusJSON {
 	ok, errMsg, at := cloudmode.Health()
 	counts := provider.CloudCatalogCounts()
 	st := cloudStatusJSON{
-		CloudOnly:   CloudOnly,
-		Configured:  c.Configured(),
-		URL:         c.URL,
-		HasAdminKey: c.AdminKey != "",
-		HasAgentKey: c.AgentKey != "",
-		HasWebKey:   c.WebKey != "",
-		OK:          ok,
-		Error:       errMsg,
-		Counts:      counts,
+		CloudOnly:       CloudOnly,
+		Configured:      c.Configured(),
+		URL:             c.URL,
+		WebURL:          c.WebURL,
+		WebBasicUser:    c.WebBasicUser,
+		HasWebBasicPass: c.WebBasicPass != "",
+		HasAdminKey:     c.AdminKey != "",
+		HasAgentKey:     c.AgentKey != "",
+		HasWebKey:       c.WebKey != "",
+		OK:              ok,
+		Error:           errMsg,
+		Counts:          counts,
 	}
 	if !at.IsZero() {
 		st.UpdatedAt = at.Format(time.RFC3339)
@@ -142,10 +150,13 @@ func cloudRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /api/cloud/test", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
-			URL      string `json:"url"`
-			AdminKey string `json:"adminKey"`
-			AgentKey string `json:"agentKey"`
-			WebKey   string `json:"webKey"`
+			URL          string `json:"url"`
+			WebURL       string `json:"webUrl"`
+			WebBasicUser string `json:"webBasicUser"`
+			WebBasicPass string `json:"webBasicPass"`
+			AdminKey     string `json:"adminKey"`
+			AgentKey     string `json:"agentKey"`
+			WebKey       string `json:"webKey"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 16384)).Decode(&in); err != nil {
 			fail(rw, err)
@@ -161,12 +172,31 @@ func cloudRoutes(mux *http.ServeMux) {
 			fail(rw, err)
 			return
 		}
+		webURL := strings.TrimSpace(in.WebURL)
+		webKeyFromURL := ""
+		if webURL != "" {
+			webURL, webKeyFromURL, err = cloudmode.NormalizeURL(webURL)
+			if err != nil {
+				fail(rw, fmt.Errorf("web URL: %w", err))
+				return
+			}
+		}
+		effectiveWebURL := norm
+		if webURL != "" {
+			effectiveWebURL = webURL
+		}
+		sameWebHost := strings.EqualFold(effectiveWebURL, old.EffectiveWebURL())
 		adminKey := strings.TrimSpace(in.AdminKey)
 		agentKey := strings.TrimSpace(in.AgentKey)
 		webKey := strings.TrimSpace(in.WebKey)
 		if webKey == "" {
+			webKey = webKeyFromURL
+		}
+		if webKey == "" {
 			webKey = extractedWebKey
 		}
+		webBasicUser := strings.TrimSpace(in.WebBasicUser)
+		webBasicPass := in.WebBasicPass
 		if strings.EqualFold(norm, old.URL) {
 			if adminKey == "" {
 				adminKey = old.AdminKey
@@ -178,6 +208,15 @@ func cloudRoutes(mux *http.ServeMux) {
 				webKey = old.WebKey
 			}
 		}
+		if sameWebHost && webBasicPass == "" {
+			if webBasicUser == "" || webBasicUser == old.WebBasicUser {
+				webBasicPass = old.WebBasicPass
+			}
+		}
+		if webBasicUser == "" && sameWebHost && webBasicPass == "" {
+			webBasicUser = old.WebBasicUser
+			webBasicPass = old.WebBasicPass
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		counts, err := provider.ProbeCloud(ctx, norm, adminKey, agentKey, webKey)
@@ -188,7 +227,7 @@ func cloudRoutes(mux *http.ServeMux) {
 		webOK := false
 		webErr := ""
 		if webKey != "" {
-			if err := probeWebKey(ctx, norm, webKey); err != nil {
+			if err := probeWebKey(ctx, effectiveWebURL, webBasicUser, webBasicPass, webKey); err != nil {
 				webErr = err.Error()
 			} else {
 				webOK = true
@@ -197,6 +236,7 @@ func cloudRoutes(mux *http.ServeMux) {
 		writeJSON(rw, map[string]any{
 			"ok":     true,
 			"url":    norm,
+			"webUrl": webURL,
 			"counts": counts,
 			"webOK":  webOK,
 			"webErr": webErr,
@@ -205,11 +245,15 @@ func cloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/cloud/save", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			URL           string `json:"url"`
+			WebURL        string `json:"webUrl"`
+			WebBasicUser  string `json:"webBasicUser"`
+			WebBasicPass  string `json:"webBasicPass"`
 			AdminKey      string `json:"adminKey"`
 			AgentKey      string `json:"agentKey"`
 			WebKey        string `json:"webKey"`
 			ClearAgentKey bool   `json:"clearAgentKey"`
 			ClearWebKey   bool   `json:"clearWebKey"`
+			ClearWebBasic bool   `json:"clearWebBasic"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 16384)).Decode(&in); err != nil {
 			fail(rw, err)
@@ -221,8 +265,18 @@ func cloudRoutes(mux *http.ServeMux) {
 			fail(rw, err)
 			return
 		}
+		webURL := strings.TrimSpace(in.WebURL)
+		webKeyFromURL := ""
+		if webURL != "" {
+			webURL, webKeyFromURL, err = cloudmode.NormalizeURL(webURL)
+			if err != nil {
+				fail(rw, fmt.Errorf("web URL: %w", err))
+				return
+			}
+		}
 		sameHost := strings.EqualFold(norm, old.URL)
-		cfg := cloudmode.Config{URL: norm}
+		cfg := cloudmode.Config{URL: norm, WebURL: webURL}
+		sameWebHost := strings.EqualFold(cfg.EffectiveWebURL(), old.EffectiveWebURL())
 		if k := strings.TrimSpace(in.AdminKey); k != "" {
 			cfg.AdminKey = k
 		} else if sameHost {
@@ -239,10 +293,21 @@ func cloudRoutes(mux *http.ServeMux) {
 			cfg.WebKey = ""
 		} else if k := strings.TrimSpace(in.WebKey); k != "" {
 			cfg.WebKey = k
+		} else if webKeyFromURL != "" {
+			cfg.WebKey = webKeyFromURL
 		} else if extractedWebKey != "" {
 			cfg.WebKey = extractedWebKey
 		} else if sameHost {
 			cfg.WebKey = old.WebKey
+		}
+		if !in.ClearWebBasic {
+			u := strings.TrimSpace(in.WebBasicUser)
+			cfg.WebBasicUser = u
+			if in.WebBasicPass != "" {
+				cfg.WebBasicPass = in.WebBasicPass
+			} else if sameWebHost && u != "" && u == old.WebBasicUser {
+				cfg.WebBasicPass = old.WebBasicPass
+			}
 		}
 		if !cfg.Configured() {
 			fail(rw, errors.New("API key is required"))
@@ -298,7 +363,20 @@ func cloudRoutes(mux *http.ServeMux) {
 	})
 }
 
-const cloudWebProxy404Msg = "云端反向代理只放行了 /api/hello，未将 /api/* 转发到 magpie web（收到 404）— 请在 nginx 中将 location /api/ 代理到 magpie web 端口（如 3430）"
+const cloudWebProxy404Msg = "云端地址未将 /api/* 转发到 magpie web（收到 404）；如果 Web 面板在独立域名（如 https://magpie.example.com），请在「Web 地址」中填写"
+
+const cloudWebBasicAuthMsg = "云端 Web 地址开启了 HTTP Basic 认证，请填写或检查 Basic 用户名和密码"
+
+func isBasicAuthChallenge(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusUnauthorized &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))), "basic")
+}
+
+func applyBasicAuth(req *http.Request, user, pass string) {
+	if user != "" || pass != "" {
+		req.SetBasicAuth(user, pass)
+	}
+}
 
 func isProxyNotFound(status int, ct string, body []byte) bool {
 	if status != http.StatusNotFound {
@@ -317,8 +395,8 @@ func writeProxy404(rw http.ResponseWriter) {
 	})
 }
 
-func probeWebKey(ctx context.Context, baseURL, webKey string) error {
-	cookies, err := exchangeWebCookie(ctx, baseURL, webKey)
+func probeWebKey(ctx context.Context, baseURL, basicUser, basicPass, webKey string) error {
+	cookies, err := exchangeWebCookie(ctx, baseURL, basicUser, basicPass, webKey)
 	if err != nil {
 		return err
 	}
@@ -331,6 +409,7 @@ func probeWebKey(ctx context.Context, baseURL, webKey string) error {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
+	applyBasicAuth(req, basicUser, basicPass)
 	for _, c := range cookies {
 		req.AddCookie(c)
 	}
@@ -340,6 +419,9 @@ func probeWebKey(ctx context.Context, baseURL, webKey string) error {
 	}
 	defer resp.Body.Close()
 	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if isBasicAuthChallenge(resp) {
+		return errors.New(cloudWebBasicAuthMsg)
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return errors.New("cloud rejected MAGPIE_WEB_KEY")
 	}
@@ -349,7 +431,7 @@ func probeWebKey(ctx context.Context, baseURL, webKey string) error {
 	return nil
 }
 
-func exchangeWebCookie(ctx context.Context, baseURL, webKey string) ([]*http.Cookie, error) {
+func exchangeWebCookie(ctx context.Context, baseURL, basicUser, basicPass, webKey string) ([]*http.Cookie, error) {
 	u, err := url.Parse(strings.TrimRight(baseURL, "/") + "/api/hello")
 	if err != nil {
 		return nil, err
@@ -363,6 +445,7 @@ func exchangeWebCookie(ctx context.Context, baseURL, webKey string) ([]*http.Coo
 	if err != nil {
 		return nil, err
 	}
+	applyBasicAuth(req, basicUser, basicPass)
 	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, err
@@ -374,6 +457,9 @@ func exchangeWebCookie(ctx context.Context, baseURL, webKey string) ([]*http.Coo
 			kept = append(kept, c)
 		}
 	}
+	if isBasicAuthChallenge(resp) {
+		return nil, errors.New(cloudWebBasicAuthMsg)
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, errors.New("cloud rejected MAGPIE_WEB_KEY")
 	}
@@ -383,20 +469,20 @@ func exchangeWebCookie(ctx context.Context, baseURL, webKey string) ([]*http.Coo
 	return kept, nil
 }
 
-func (s *cloudProxyState) webCookies(ctx context.Context, baseURL, webKey string, refresh bool) ([]*http.Cookie, error) {
+func (s *cloudProxyState) webCookies(ctx context.Context, baseURL, basicUser, basicPass, webKey string, refresh bool) ([]*http.Cookie, error) {
 	s.mu.Lock()
-	if !refresh && s.webURL == baseURL && s.webKey == webKey && len(s.cookies) > 0 {
+	if !refresh && s.webURL == baseURL && s.webBasicUser == basicUser && s.webBasicPass == basicPass && s.webKey == webKey && len(s.cookies) > 0 {
 		cs := append([]*http.Cookie(nil), s.cookies...)
 		s.mu.Unlock()
 		return cs, nil
 	}
 	s.mu.Unlock()
-	cs, err := exchangeWebCookie(ctx, baseURL, webKey)
+	cs, err := exchangeWebCookie(ctx, baseURL, basicUser, basicPass, webKey)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
-	s.webURL, s.webKey, s.cookies = baseURL, webKey, cs
+	s.webURL, s.webBasicUser, s.webBasicPass, s.webKey, s.cookies = baseURL, basicUser, basicPass, webKey, cs
 	s.mu.Unlock()
 	return cs, nil
 }
@@ -734,12 +820,13 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 	if r.Body != nil {
 		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	}
+	webBase := cfg.EffectiveWebURL()
 	do := func(refresh bool) (*http.Response, error) {
-		cookies, err := cloudState.webCookies(r.Context(), cfg.URL, cfg.WebKey, refresh)
+		cookies, err := cloudState.webCookies(r.Context(), webBase, cfg.WebBasicUser, cfg.WebBasicPass, cfg.WebKey, refresh)
 		if err != nil {
 			return nil, err
 		}
-		targetURL := cfg.URL + r.URL.Path
+		targetURL := webBase + r.URL.Path
 		if r.URL.RawQuery != "" {
 			targetURL += "?" + r.URL.RawQuery
 		}
@@ -753,13 +840,14 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 		if acc := r.Header.Get("Accept"); acc != "" {
 			outReq.Header.Set("Accept", acc)
 		}
+		applyBasicAuth(outReq, cfg.WebBasicUser, cfg.WebBasicPass)
 		for _, c := range cookies {
 			outReq.AddCookie(c)
 		}
 		return client.Do(outReq)
 	}
 	resp, err := do(false)
-	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && !isBasicAuthChallenge(resp) {
 		resp.Body.Close()
 		resp, err = do(true)
 	}
@@ -840,12 +928,13 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 	if r.Body != nil {
 		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	}
+	webBase := cfg.EffectiveWebURL()
 	do := func(refresh bool) (*http.Response, error) {
-		cookies, err := cloudState.webCookies(r.Context(), cfg.URL, cfg.WebKey, refresh)
+		cookies, err := cloudState.webCookies(r.Context(), webBase, cfg.WebBasicUser, cfg.WebBasicPass, cfg.WebKey, refresh)
 		if err != nil {
 			return nil, err
 		}
-		targetURL := cfg.URL + r.URL.Path
+		targetURL := webBase + r.URL.Path
 		if r.URL.RawQuery != "" {
 			targetURL += "?" + r.URL.RawQuery
 		}
@@ -859,6 +948,7 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 		if acc := r.Header.Get("Accept"); acc != "" {
 			outReq.Header.Set("Accept", acc)
 		}
+		applyBasicAuth(outReq, cfg.WebBasicUser, cfg.WebBasicPass)
 		for _, c := range cookies {
 			outReq.AddCookie(c)
 		}
@@ -866,7 +956,7 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 		return client.Do(outReq)
 	}
 	resp, err := do(false)
-	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && !isBasicAuthChallenge(resp) {
 		resp.Body.Close()
 		resp, err = do(true)
 	}

@@ -307,10 +307,10 @@ index 915bfab..7a7c262 100644
    tabletQuery.addEventListener?.("change", layoutNav);
    layoutNav();
 diff --git a/internal/gui/assets/i18n.js b/internal/gui/assets/i18n.js
-index bec0f40..07fb2c4 100644
+index bec0f40..26c86ae 100644
 --- a/internal/gui/assets/i18n.js
 +++ b/internal/gui/assets/i18n.js
-@@ -477,6 +477,35 @@ const I18N = {
+@@ -477,6 +477,44 @@ const I18N = {
      "Browser access": "浏览器访问",
      "Open magpie in a browser": "在浏览器中打开 magpie",
      "Another magpie": "另一个 magpie",
@@ -321,6 +321,15 @@ index bec0f40..07fb2c4 100644
 +    "Agent API Key (optional)": "Agent 流量 Key（可选）",
 +    "Web Key": "Web 管理密钥",
 +    "Web Key (optional)": "Web 管理密钥（可选）",
++    "Web URL": "Web 地址",
++    "Web URL (optional)": "Web 地址（可选）",
++    "Optional, same as Cloud server URL": "可选，默认同云端地址",
++    "Optional magpie web address if different from Cloud server URL (e.g. https://magpie.example.com)": "可选，若 magpie web 在独立域名（如 https://magpie.example.com）则填写这里",
++    "Web Basic Auth": "Web Basic 认证",
++    "Optional HTTP Basic Auth for the Web URL reverse proxy": "可选，若 Web 地址前方开启了 HTTP Basic 认证则填写用户名和密码",
++    "Username": "用户名",
++    "Basic Auth username": "Basic 认证用户名",
++    "Basic Auth password": "Basic 认证密码",
 +    "Same as Admin Key": "默认同管理 Key",
 +    "Optional, for Trace / Plugins / Icons": "可选，用于路由 Trace / 插件 / 自定义图标",
 +    "Agents connect directly to this server (no local gateway runs)": "本地不运行网关，所有 Agent 直接连接该云端服务器",
@@ -346,7 +355,7 @@ index bec0f40..07fb2c4 100644
      "Type the other magpie’s address": "请输入另一个 magpie 的地址",
      "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "请输入那个 magpie 的密钥：它打印的链接里的 k=，或它的 MAGPIE_WEB_KEY",
      "Passkeys": "通行密钥",
-@@ -7356,6 +7385,17 @@ const I18N = {
+@@ -7356,6 +7394,20 @@ const I18N = {
      "Browser access": "瀏覽器存取",
      "Open magpie in a browser": "在瀏覽器中開啟 magpie",
      "Another magpie": "另一個 magpie",
@@ -355,6 +364,9 @@ index bec0f40..07fb2c4 100644
 +    "Admin API Key": "管理 API Key",
 +    "Agent API Key": "Agent 流量 Key",
 +    "Web Key": "Web 管理金鑰",
++    "Web URL": "Web 位址",
++    "Web Basic Auth": "Web Basic 驗證",
++    "Username": "使用者名稱",
 +    "Same as Admin Key": "預設同管理 Key",
 +    "Save & Sync": "儲存並同步",
 +    "Sync now": "立即同步",
@@ -378,7 +390,7 @@ index a83a352..a698bd7 100644
        <div class="row pref">
          <div class="who"><div class="name" data-t>Proxy</div><div class="sub" id="proxySub"></div></div>
 diff --git a/internal/gui/assets/plugins/gateway/settings.js b/internal/gui/assets/plugins/gateway/settings.js
-index 5f29631..6c2c72b 100644
+index 5f29631..93b5b72 100644
 --- a/internal/gui/assets/plugins/gateway/settings.js
 +++ b/internal/gui/assets/plugins/gateway/settings.js
 @@ -211,6 +211,7 @@ function corsSays(m) {
@@ -389,7 +401,7 @@ index 5f29631..6c2c72b 100644
    renderWebPage(); // Browser access, the section under this one
    renderRemote(); // Another magpie, under that
    const box = $("#corsList");
-@@ -1079,3 +1080,167 @@ function renderRemote(asked) {
+@@ -1079,3 +1080,189 @@ function renderRemote(asked) {
    }
    box.replaceChildren(row(t("Address"), addr), row(t("Key"), ...tools));
  }
@@ -397,7 +409,7 @@ index 5f29631..6c2c72b 100644
 +// renderCloud: Cloud server configuration for the cloud-only client build.
 +// No local gateway listens in this mode: every local agent writes the cloud
 +// URL and API key directly, and UI pages read/edit the cloud server.
-+let cloudUiState = null, cloudDraft = { url: null, adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
++let cloudUiState = null, cloudDraft = { url: null, webUrl: null, webBasicUser: null, webBasicPass: "", adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
 +function hideLocalGatewayRows() {
 +  if (!window.bootPrefs?.cloudMode) return;
 +  for (const id of ["portList", "bareIdsRow", "lanList", "allowList", "mtlsList", "httpsList", "corsList", "webPageHead", "webPageList", "passkeyHead", "passkeyList", "remoteHead", "remoteList", "gatewayPauseRow", "netMore"]) {
@@ -454,6 +466,23 @@ index 5f29631..6c2c72b 100644
 +  webKey.setAttribute("aria-label", t("Web Key (optional)"));
 +  webKey.oninput = () => { cloudDraft.webKey = webKey.value; };
 +
++  const webAddr = input(cloudDraft.webUrl ?? s.webUrl ?? "", t("Optional, same as Cloud server URL"));
++  webAddr.className = "words remote-url";
++  webAddr.setAttribute("aria-label", t("Web URL (optional)"));
++  webAddr.oninput = () => { cloudDraft.webUrl = webAddr.value; };
++
++  const basicUser = input(cloudDraft.webBasicUser ?? s.webBasicUser ?? "", t("Username"));
++  basicUser.className = "words remote-key";
++  basicUser.style.cssText = "width:120px;flex:none";
++  basicUser.setAttribute("aria-label", t("Basic Auth username"));
++  basicUser.oninput = () => { cloudDraft.webBasicUser = basicUser.value; };
++
++  const basicPass = input(cloudDraft.webBasicPass, s.hasWebBasicPass ? t("Kept") : t("Password"), "password");
++  basicPass.className = "words remote-key";
++  basicPass.style.cssText = "width:140px;flex:none";
++  basicPass.setAttribute("aria-label", t("Basic Auth password"));
++  basicPass.oninput = () => { cloudDraft.webBasicPass = basicPass.value; };
++
 +  const statusText = () => {
 +    if (cloudDraft.note) return cloudDraft.note;
 +    if (!s.configured) return t("Local gateway is disabled. Enter your cloud server URL and API key.");
@@ -469,6 +498,9 @@ index 5f29631..6c2c72b 100644
 +
 +  const payload = () => ({
 +    url: (cloudDraft.url ?? s.url ?? "").trim(),
++    webUrl: (cloudDraft.webUrl ?? s.webUrl ?? "").trim(),
++    webBasicUser: (cloudDraft.webBasicUser ?? s.webBasicUser ?? "").trim(),
++    webBasicPass: cloudDraft.webBasicPass,
 +    adminKey: cloudDraft.adminKey.trim(),
 +    agentKey: cloudDraft.agentKey.trim(),
 +    webKey: cloudDraft.webKey.trim(),
@@ -499,7 +531,7 @@ index 5f29631..6c2c72b 100644
 +    api("cloud/save", payload())
 +      .then((r) => {
 +        cloudUiState = r;
-+        cloudDraft = { url: null, adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
++        cloudDraft = { url: null, webUrl: null, webBasicUser: null, webBasicPass: "", adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
 +        window.bootPrefs.cloudConfigured = r.configured;
 +        window.bootPrefs.cloudURL = r.url;
 +        if (typeof renderSideGw === "function") renderSideGw({ url: r.url, running: r.ok, cloud: true, configured: r.configured });
@@ -532,7 +564,7 @@ index 5f29631..6c2c72b 100644
 +    forgetBtn.onclick = () => api("cloud/forget", {})
 +      .then((r) => {
 +        cloudUiState = r;
-+        cloudDraft = { url: null, adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
++        cloudDraft = { url: null, webUrl: null, webBasicUser: null, webBasicPass: "", adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
 +        window.bootPrefs.cloudConfigured = false;
 +        window.bootPrefs.cloudURL = "";
 +        if (typeof renderSideGw === "function") renderSideGw({ url: "", running: false, cloud: true, configured: false });
@@ -541,7 +573,7 @@ index 5f29631..6c2c72b 100644
 +      .catch(statusTErr);
 +    acts.push(forgetBtn);
 +  }
-+  for (const f of [addr, adminKey, agentKey, webKey]) {
++  for (const f of [addr, webAddr, basicUser, basicPass, adminKey, agentKey, webKey]) {
 +    f.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") saveBtn.onclick(); };
 +  }
 +
@@ -553,6 +585,8 @@ index 5f29631..6c2c72b 100644
 +    row(t("Cloud server URL"), t("Agents connect directly to this server (no local gateway runs)"), addr),
 +    row(t("Admin API Key"), t("Reads and edits providers, routing groups, keys, usage and quotas"), adminKey),
 +    row(t("Agent API Key"), t("Optional non-admin key written into local agent configs; defaults to Admin Key"), agentKey),
++    row(t("Web URL"), t("Optional magpie web address if different from Cloud server URL (e.g. https://magpie.example.com)"), webAddr),
++    row(t("Web Basic Auth"), t("Optional HTTP Basic Auth for the Web URL reverse proxy"), basicUser, basicPass),
 +    row(t("Web Key"), t("Optional MAGPIE_WEB_KEY for routing traces, custom icons, plugins and archives"), webKey),
 +    statRow,
 +  );
