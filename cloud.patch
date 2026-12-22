@@ -1,0 +1,654 @@
+diff --git a/internal/agent/alma.go b/internal/agent/alma.go
+index 6bc604c..d910b07 100644
+--- a/internal/agent/alma.go
++++ b/internal/agent/alma.go
+@@ -47,6 +47,7 @@ import (
+ 
+ 	"github.com/yetone/magpie/internal/appdir"
+ 	"github.com/yetone/magpie/internal/catalog"
++	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/gateway"
+ 	"github.com/yetone/magpie/internal/proc"
+ )
+@@ -88,7 +89,7 @@ type almaSide struct {
+ var almaHere = &almaSide{id: "alma", api: almaHereAPI, down: errAlmaDown, v1: gatewayV1,
+ 	key:       func() string { return agentKey("alma") },
+ 	installed: func() bool { return almaInstalled() },
+-	ours:      func(base string) bool { return !onAnotherMachine(base) }}
++	ours:      func(base string) bool { return cloudmode.IsTarget(base) || !onAnotherMachine(base) }}
+ 
+ // skey is a stash key of this computer's Alma ("alma.takeout") as this
+ // side's.
+diff --git a/internal/agent/gatewaykey.go b/internal/agent/gatewaykey.go
+index ce84aa8..0a26c2c 100644
+--- a/internal/agent/gatewaykey.go
++++ b/internal/agent/gatewaykey.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/yetone/magpie/internal/access"
++	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/gateway"
+ )
+ 
+@@ -28,6 +29,11 @@ func keyAt(gw string) string {
+ 	if k := genKeyAt(gw); k != "" {
+ 		return k // a headless generation's own address (gen.go)
+ 	}
++	if cloudmode.IsTarget(gw) {
++		if k := cloudmode.EffectiveAgentKey(); k != "" {
++			return k
++		}
++	}
+ 	if onAnotherMachine(gw) {
+ 		if gateway.OnWSLNet(gw) {
+ 			if k := gateway.WSLKey(); k != "" {
+@@ -57,6 +63,11 @@ func KeyAt(gw string) string { return keyAt(gw) }
+ // every subscription this magpie shares. There it is the loopback token,
+ // which another computer's gateway refuses and which spends nothing here.
+ func ClientKeyAt(base string) string {
++	if cloudmode.IsTarget(base) {
++		if k := cloudmode.EffectiveAgentKey(); k != "" {
++			return k
++		}
++	}
+ 	if ownGateway(base) {
+ 		return keyAt(base)
+ 	}
+@@ -107,6 +118,9 @@ var localIP = func(ip net.IP) bool {
+ // gw is this computer's own (keyAt is the local key), "" otherwise. The
+ // gateway takes it off the path (gateway.takeLocalPathKey).
+ func keyPathAt(gw string) string {
++	if cloudmode.IsTarget(gw) {
++		return ""
++	}
+ 	if k := keyAt(gw); k != gateway.Token && k == gateway.LocalKeyMade() {
+ 		return "/" + k
+ 	}
+@@ -128,6 +142,9 @@ func (p place) keyedV1() string { return keyedV1(p.gw()) }
+ // such an agent: with the local key before it as keyedV1's.
+ func keyedAgentURL(gw, id string) string {
+ 	gw = strings.TrimRight(gw, "/")
++	if cloudmode.IsTarget(gw) {
++		return gw
++	}
+ 	return gateway.AgentURL(gw+keyPathAt(gw), id)
+ }
+ 
+@@ -147,8 +164,10 @@ func (a *Agent) V1(gw string) string {
+ 		gw = a.Gateway()
+ 	}
+ 	gw = strings.TrimRight(gw, "/")
+-	if kind, _, _ := strings.Cut(a.ID, "@"); slices.Contains(namedAtPath, kind) {
+-		return gateway.AgentURL(gw, kind) + "/v1"
++	if !cloudmode.IsTarget(gw) {
++		if kind, _, _ := strings.Cut(a.ID, "@"); slices.Contains(namedAtPath, kind) {
++			return gateway.AgentURL(gw, kind) + "/v1"
++		}
+ 	}
+ 	return gw + "/v1"
+ }
+@@ -166,6 +185,11 @@ func (p place) gwKey() string { return keyAt(p.gw()) }
+ // agentKeyAt is keyAt for an agent whose key on this machine names it
+ // (gateway.TokenFor), for requests that carry nothing else of it.
+ func agentKeyAt(agent, gw string) string {
++	if cloudmode.IsTarget(gw) {
++		if k := cloudmode.EffectiveAgentKey(); k != "" {
++			return k
++		}
++	}
+ 	k := keyAt(gw)
+ 	if wk := gateway.WSLKeyMade(); k == wk && wk != "" {
+ 		return wk + "-" + agent // the gateway reads it as TokenFor(agent)
+@@ -194,6 +218,9 @@ func agentKey(agent string) string { return agentKeyAt(agent, gateway.URL()) }
+ // computer is while a key is asked of it (gateway.LocalKey), kept so after
+ // that is turned off again.
+ func ourKey(k string) bool {
++	if cloudmode.IsCloudKey(k) {
++		return true
++	}
+ 	if k == gateway.Token {
+ 		return true
+ 	}
+@@ -266,6 +293,9 @@ func gatewayTakes(k string) bool {
+ // gateway.Token, the LAN sharing key, the WSL or local key, or one naming
+ // the agent (gateway.TokenFor, or the WSL or local key's).
+ func gatewayKey(want string) bool {
++	if cloudmode.IsCloudKey(want) {
++		return true
++	}
+ 	if ourKey(want) || strings.HasPrefix(want, gateway.Token+"-") && !strings.ContainsAny(want, "/:") {
+ 		return true
+ 	}
+diff --git a/internal/agent/reach.go b/internal/agent/reach.go
+index beec4f8..c8baf4e 100644
+--- a/internal/agent/reach.go
++++ b/internal/agent/reach.go
+@@ -2,6 +2,7 @@ package agent
+ 
+ import (
+ 	"cmp"
++	"context"
+ 	"crypto/rand"
+ 	"crypto/tls"
+ 	"encoding/hex"
+@@ -16,6 +17,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/gateway"
+ 	"github.com/yetone/magpie/internal/lazyre"
+ 	"github.com/yetone/magpie/internal/netproxy"
+@@ -61,6 +63,19 @@ func realReachProbe(base string) bool {
+ var magpieProbe = realMagpieProbe
+ 
+ func realMagpieProbe(base string) bool {
++	if cloudmode.IsTarget(base) {
++		c := &http.Client{Timeout: 5 * time.Second}
++		req, err := cloudmode.NewRequest(context.Background(), http.MethodGet, base, "/v1/models", cloudmode.EffectiveAgentKey())
++		if err != nil {
++			return false
++		}
++		res, err := c.Do(req)
++		if err != nil {
++			return false
++		}
++		res.Body.Close()
++		return res.StatusCode == http.StatusOK
++	}
+ 	c := &http.Client{Timeout: 3 * time.Second}
+ 	u, nonce := selfAsk(base)
+ 	res, err := c.Get(u)
+diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
+index 2acf665..ee56df7 100644
+--- a/internal/gateway/gateway.go
++++ b/internal/gateway/gateway.go
+@@ -31,6 +31,7 @@ import (
+ 	"github.com/yetone/magpie/internal/access"
+ 	"github.com/yetone/magpie/internal/awake"
+ 	"github.com/yetone/magpie/internal/catalog"
++	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/codexrelay"
+ 	"github.com/yetone/magpie/internal/egress"
+ 	"github.com/yetone/magpie/internal/filememo"
+@@ -506,6 +507,9 @@ func SavedURL() string { return "http://" + settings.SavedAddr() }
+ // URL is the base URL agents use, e.g. http://127.0.0.1:3425: a gateway
+ // listening on every interface is reached here on loopback.
+ func URL() string {
++	if u := cloudmode.TargetURL(); u != "" {
++		return u
++	}
+ 	a := Addr()
+ 	// the last address's URL, kept: every agent's wiring asks for it,
+ 	// dozens of times a page's list of agents, and each parsed the
+diff --git a/internal/gui/api.go b/internal/gui/api.go
+index 32f8e02..3c9ac96 100644
+--- a/internal/gui/api.go
++++ b/internal/gui/api.go
+@@ -37,6 +37,7 @@ import (
+ 	"github.com/yetone/magpie/internal/bark"
+ 	"github.com/yetone/magpie/internal/catalog"
+ 	"github.com/yetone/magpie/internal/claudecode"
++	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/codexcat"
+ 	"github.com/yetone/magpie/internal/desktopiso"
+ 	"github.com/yetone/magpie/internal/filememo"
+@@ -1689,7 +1690,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+ 		// is drawn from the start, not held back until providers has come
+ 		// in (#1519's read waits for the agents); only this process's own,
+ 		// for one served by another magpie is the providers' read to find
+-		if served.Load() != nil {
++		if CloudOnly {
++			boot["cloudMode"] = true
++			boot["cloudConfigured"] = cloudmode.Configured()
++			boot["cloudURL"] = cloudmode.TargetURL()
++			boot["sideGateway"] = cloudSideGateway()
++		} else if served.Load() != nil {
+ 			side := map[string]any{"url": gateway.URL(), "running": true, "boot": true}
+ 			// and MAGPIE_PUBLIC_URL while other machines are let in, which
+ 			// a page they open (magpie web) shows instead (noahhrreion on
+@@ -2252,6 +2258,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+ 	gatewayFixRoutes(mux)
+ 	gatewayPauseRoutes(mux)
+ 	gatewayModeRoutes(mux)
++	cloudRoutes(mux)
+ 	if !isWeb(w) {
+ 		appPageRoutes(mux)
+ 		remoteRoutes(mux, w)
+@@ -4485,7 +4492,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+ 	speedsAPI(mux)
+ 	modelPriceRoutes(mux)
+ 	devListen(mux)
+-	return noFramedAPI(held(mux))
++	return cloudProxy(noFramedAPI(held(mux)))
+ }
+ 
+ // noFramedAPI turns away a request for /api that no page of the window's
+diff --git a/internal/gui/assets/app.js b/internal/gui/assets/app.js
+index 915bfab..7a7c262 100644
+--- a/internal/gui/assets/app.js
++++ b/internal/gui/assets/app.js
+@@ -23238,6 +23238,19 @@ function renderSideGw(g) {
+   if (!b) return;
+   if (g) sideGwAt = g;
+   g = sideGwAt;
++  if (g?.cloud || window.bootPrefs?.cloudMode) {
++    b.hidden = false;
++    const url = g?.url || window.bootPrefs?.cloudURL || "";
++    let host = url;
++    try { host = new URL(url).host; } catch {}
++    const ok = !!g?.running && !!url;
++    b.classList.toggle("off", !ok);
++    const s = b.querySelector("span");
++    s.textContent = url ? (ok ? t("Cloud") + " " + host : t("Cloud offline") + " " + host) : t("Cloud not set");
++    if (ok && s.scrollWidth > s.clientWidth) s.textContent = host;
++    b.title = url ? t("Cloud server") + " " + url : t("Configure cloud server in Settings › Network and sharing");
++    return;
++  }
+   b.hidden = !g?.url;
+   if (b.hidden) return;
+   // a page other machines open (magpie web) says where they reach it,
+@@ -23255,7 +23268,15 @@ function renderSideGw(g) {
+   b.title = (g.running ? t("Gateway") + " " + url : url) + (web || url == g.url ? "" : " · " + g.url);
+ }
+ if (mode === "window") {
+-  $("#sideGw").onclick = () => { show("gateway"); $("#sideGw").blur(); };
++  $("#sideGw").onclick = () => {
++    if (window.bootPrefs?.cloudMode && !window.bootPrefs?.cloudConfigured) {
++      show("settings");
++      $("#setTab-network")?.click();
++    } else {
++      show("gateway");
++    }
++    $("#sideGw").blur();
++  };
+   sideQuery.addEventListener?.("change", layoutNav);
+   tabletQuery.addEventListener?.("change", layoutNav);
+   layoutNav();
+diff --git a/internal/gui/assets/i18n.js b/internal/gui/assets/i18n.js
+index bec0f40..07fb2c4 100644
+--- a/internal/gui/assets/i18n.js
++++ b/internal/gui/assets/i18n.js
+@@ -477,6 +477,35 @@ const I18N = {
+     "Browser access": "浏览器访问",
+     "Open magpie in a browser": "在浏览器中打开 magpie",
+     "Another magpie": "另一个 magpie",
++    "Cloud server": "云端服务器",
++    "Cloud server URL": "云端地址",
++    "Admin API Key": "管理 API Key",
++    "Agent API Key": "Agent 流量 Key",
++    "Agent API Key (optional)": "Agent 流量 Key（可选）",
++    "Web Key": "Web 管理密钥",
++    "Web Key (optional)": "Web 管理密钥（可选）",
++    "Same as Admin Key": "默认同管理 Key",
++    "Optional, for Trace / Plugins / Icons": "可选，用于路由 Trace / 插件 / 自定义图标",
++    "Agents connect directly to this server (no local gateway runs)": "本地不运行网关，所有 Agent 直接连接该云端服务器",
++    "Reads and edits providers, routing groups, keys, usage and quotas": "用于读取和编辑供应商、路由组、密钥、用量与额度",
++    "Optional non-admin key written into local agent configs; defaults to Admin Key": "可选，建议填非 admin 权限的普通 Key 写入本机 Agent；留空则复用管理 Key",
++    "Optional MAGPIE_WEB_KEY for routing traces, custom icons, plugins and archives": "可选，填云端 MAGPIE_WEB_KEY 可解锁路由 Trace、自定义图标、插件与归档正文",
++    "Local gateway is disabled. Enter your cloud server URL and API key.": "本地网关已禁用，请填入云端地址和 API Key。",
++    "Connected": "已连接",
++    "Disconnected": "未连接",
++    "Web key set": "已配 Web 密钥",
++    "Web key OK": "Web 密钥有效",
++    "Save & Sync": "保存并同步",
++    "Sync now": "立即同步",
++    "Saved and synced from cloud": "已保存并从云端同步目录",
++    "Synced from cloud": "已从云端同步目录",
++    "Cloud": "云端",
++    "Cloud offline": "云端离线",
++    "Cloud not set": "未配置云端",
++    "Configure cloud server in Settings › Network and sharing": "前往 设置 → 网络与共享 配置云端服务器",
++    "{n} models": "{n} 个模型",
++    "{n} providers": "{n} 个供应商",
++    "{n} groups": "{n} 个路由组",
+     "Type the other magpie’s address": "请输入另一个 magpie 的地址",
+     "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "请输入那个 magpie 的密钥：它打印的链接里的 k=，或它的 MAGPIE_WEB_KEY",
+     "Passkeys": "通行密钥",
+@@ -7356,6 +7385,17 @@ const I18N = {
+     "Browser access": "瀏覽器存取",
+     "Open magpie in a browser": "在瀏覽器中開啟 magpie",
+     "Another magpie": "另一個 magpie",
++    "Cloud server": "雲端伺服器",
++    "Cloud server URL": "雲端網址",
++    "Admin API Key": "管理 API Key",
++    "Agent API Key": "Agent 流量 Key",
++    "Web Key": "Web 管理金鑰",
++    "Same as Admin Key": "預設同管理 Key",
++    "Save & Sync": "儲存並同步",
++    "Sync now": "立即同步",
++    "Cloud": "雲端",
++    "Cloud offline": "雲端離線",
++    "Cloud not set": "未設定雲端",
+     "Type the other magpie’s address": "請輸入另一個 magpie 的位址",
+     "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "請輸入那個 magpie 的金鑰：它印出的連結中的 k=，或它的 MAGPIE_WEB_KEY",
+     "Passkeys": "通行金鑰",
+diff --git a/internal/gui/assets/index.html b/internal/gui/assets/index.html
+index a83a352..a698bd7 100644
+--- a/internal/gui/assets/index.html
++++ b/internal/gui/assets/index.html
+@@ -512,6 +512,8 @@
+     </details>
+   </section>
+   <section class="set-page" id="setPage-network" role="tabpanel" aria-labelledby="setTab-network">
++    <div class="row-head" id="cloudHead" hidden><span class="label" data-t>Cloud server</span></div>
++    <div class="list prefs" id="cloudList" hidden></div>
+     <div class="list prefs">
+       <div class="row pref">
+         <div class="who"><div class="name" data-t>Proxy</div><div class="sub" id="proxySub"></div></div>
+diff --git a/internal/gui/assets/plugins/gateway/settings.js b/internal/gui/assets/plugins/gateway/settings.js
+index 5f29631..6c2c72b 100644
+--- a/internal/gui/assets/plugins/gateway/settings.js
++++ b/internal/gui/assets/plugins/gateway/settings.js
+@@ -211,6 +211,7 @@ function corsSays(m) {
+   return t(m);
+ }
+ function renderCORS(s) {
++  renderCloud(); // Cloud server, at the top of Network and sharing (cloud-only build)
+   renderWebPage(); // Browser access, the section under this one
+   renderRemote(); // Another magpie, under that
+   const box = $("#corsList");
+@@ -1079,3 +1080,167 @@ function renderRemote(asked) {
+   }
+   box.replaceChildren(row(t("Address"), addr), row(t("Key"), ...tools));
+ }
++
++// renderCloud: Cloud server configuration for the cloud-only client build.
++// No local gateway listens in this mode: every local agent writes the cloud
++// URL and API key directly, and UI pages read/edit the cloud server.
++let cloudUiState = null, cloudDraft = { url: null, adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
++function hideLocalGatewayRows() {
++  if (!window.bootPrefs?.cloudMode) return;
++  for (const id of ["portList", "bareIdsRow", "lanList", "allowList", "mtlsList", "httpsList", "corsList", "webPageHead", "webPageList", "passkeyHead", "passkeyList", "remoteHead", "remoteList", "gatewayPauseRow", "netMore"]) {
++    const n = document.getElementById(id);
++    if (n) n.hidden = true;
++  }
++  const gwHead = $("#portList")?.previousElementSibling;
++  if (gwHead?.classList.contains("row-head")) gwHead.hidden = true;
++  const lanHead = $("#lanList")?.previousElementSibling;
++  if (lanHead?.classList.contains("row-head")) lanHead.hidden = true;
++  const webHead = $("#corsList")?.previousElementSibling;
++  if (webHead?.classList.contains("row-head")) webHead.hidden = true;
++}
++function renderCloud(asked) {
++  const head = $("#cloudHead"), box = $("#cloudList");
++  if (!box) return;
++  const on = !!window.bootPrefs?.cloudMode;
++  head.hidden = box.hidden = !on;
++  if (!on) return;
++  hideLocalGatewayRows();
++  if (!asked) api("cloud").then((r) => { cloudUiState = r; renderCloud(true); if (typeof renderSideGw === "function") renderSideGw({ url: r.url, running: r.ok, cloud: true, configured: r.configured }); }).catch(() => {});
++  const s = cloudUiState;
++  if (!s) return;
++  const row = (name, sub, ...tools) => {
++    const r = el("div", "row pref");
++    const who = el("div", "who");
++    who.append(el("div", "name", name));
++    if (sub) {
++      const sd = el("div", "sub", sub);
++      who.append(sd);
++    }
++    const val = el("div", "val");
++    val.append(...tools);
++    r.append(who, val);
++    return r;
++  };
++  const addr = input(cloudDraft.url ?? s.url, "https://api.example.com");
++  addr.className = "words remote-url";
++  addr.setAttribute("aria-label", t("Cloud server URL"));
++  addr.oninput = () => { cloudDraft.url = addr.value; };
++
++  const adminKey = input(cloudDraft.adminKey, s.hasAdminKey ? t("Kept") : "sk-magpie-key-…", "password");
++  adminKey.className = "words remote-key";
++  adminKey.setAttribute("aria-label", t("Admin API Key"));
++  adminKey.oninput = () => { cloudDraft.adminKey = adminKey.value; };
++
++  const agentKey = input(cloudDraft.agentKey, s.hasAgentKey ? t("Kept") : t("Same as Admin Key"), "password");
++  agentKey.className = "words remote-key";
++  agentKey.setAttribute("aria-label", t("Agent API Key (optional)"));
++  agentKey.oninput = () => { cloudDraft.agentKey = agentKey.value; };
++
++  const webKey = input(cloudDraft.webKey, s.hasWebKey ? t("Kept") : t("Optional, for Trace / Plugins / Icons"), "password");
++  webKey.className = "words remote-key";
++  webKey.setAttribute("aria-label", t("Web Key (optional)"));
++  webKey.oninput = () => { cloudDraft.webKey = webKey.value; };
++
++  const statusText = () => {
++    if (cloudDraft.note) return cloudDraft.note;
++    if (!s.configured) return t("Local gateway is disabled. Enter your cloud server URL and API key.");
++    const parts = [
++      s.ok ? t("Connected") : (s.error || t("Disconnected")),
++      s.counts?.models ? t("{n} models", { n: s.counts.models }) : "",
++      s.counts?.providers ? t("{n} providers", { n: s.counts.providers }) : "",
++      s.counts?.groups ? t("{n} groups", { n: s.counts.groups }) : "",
++      s.hasWebKey ? t("Web key set") : "",
++    ].filter(Boolean);
++    return parts.join(" · ");
++  };
++
++  const payload = () => ({
++    url: (cloudDraft.url ?? s.url ?? "").trim(),
++    adminKey: cloudDraft.adminKey.trim(),
++    agentKey: cloudDraft.agentKey.trim(),
++    webKey: cloudDraft.webKey.trim(),
++  });
++
++  const testBtn = el("button", "text", t("Test"));
++  testBtn.onclick = () => {
++    testBtn.disabled = true;
++    api("cloud/test", payload())
++      .then((r) => {
++        const msg = [
++          t("OK"),
++          t("{n} models", { n: r.counts?.models || 0 }),
++          t("{n} providers", { n: r.counts?.providers || 0 }),
++          t("{n} groups", { n: r.counts?.groups || 0 }),
++          r.webOK ? t("Web key OK") : (r.webErr ? "Web: " + r.webErr : ""),
++        ].filter(Boolean).join(" · ");
++        cloudDraft.note = msg; cloudDraft.noteKind = "ok";
++        status(msg, "ok", 3000);
++        renderCloud(true);
++      })
++      .catch((e) => { cloudDraft.note = e.message; cloudDraft.noteKind = "err"; status(e.message, "err"); renderCloud(true); });
++  };
++
++  const saveBtn = el("button", "text", t("Save & Sync"));
++  saveBtn.onclick = () => {
++    saveBtn.disabled = true;
++    api("cloud/save", payload())
++      .then((r) => {
++        cloudUiState = r;
++        cloudDraft = { url: null, adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
++        window.bootPrefs.cloudConfigured = r.configured;
++        window.bootPrefs.cloudURL = r.url;
++        if (typeof renderSideGw === "function") renderSideGw({ url: r.url, running: r.ok, cloud: true, configured: r.configured });
++        if (typeof load === "function") load();
++        if (typeof loadProviders === "function") loadProviders().catch(() => {});
++        status(t("Saved and synced from cloud"), "ok", 2500);
++        renderCloud(true);
++      })
++      .catch((e) => { saveBtn.disabled = false; cloudDraft.note = e.message; cloudDraft.noteKind = "err"; status(e.message, "err"); renderCloud(true); });
++  };
++
++  const syncBtn = el("button", "text", t("Sync now"));
++  syncBtn.onclick = () => {
++    syncBtn.disabled = true;
++    api("cloud/sync", {})
++      .then((r) => {
++        cloudUiState = r;
++        if (typeof renderSideGw === "function") renderSideGw({ url: r.url, running: r.ok, cloud: true, configured: r.configured });
++        if (typeof load === "function") load();
++        status(t("Synced from cloud"), "ok", 2000);
++        renderCloud(true);
++      })
++      .catch((e) => { syncBtn.disabled = false; status(e.message, "err"); });
++  };
++
++  const acts = [testBtn, saveBtn];
++  if (s.configured) {
++    acts.push(syncBtn);
++    const forgetBtn = el("button", "text", t("Forget"));
++    forgetBtn.onclick = () => api("cloud/forget", {})
++      .then((r) => {
++        cloudUiState = r;
++        cloudDraft = { url: null, adminKey: "", agentKey: "", webKey: "", note: "", noteKind: "" };
++        window.bootPrefs.cloudConfigured = false;
++        window.bootPrefs.cloudURL = "";
++        if (typeof renderSideGw === "function") renderSideGw({ url: "", running: false, cloud: true, configured: false });
++        renderCloud(true);
++      })
++      .catch(statusTErr);
++    acts.push(forgetBtn);
++  }
++  for (const f of [addr, adminKey, agentKey, webKey]) {
++    f.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") saveBtn.onclick(); };
++  }
++
++  const statRow = row(t("Status"), statusText(), ...acts);
++  if (cloudDraft.noteKind === "err" || (s.configured && !s.ok && !cloudDraft.note)) {
++    statRow.querySelector(".sub")?.classList.add("err");
++  }
++  box.replaceChildren(
++    row(t("Cloud server URL"), t("Agents connect directly to this server (no local gateway runs)"), addr),
++    row(t("Admin API Key"), t("Reads and edits providers, routing groups, keys, usage and quotas"), adminKey),
++    row(t("Agent API Key"), t("Optional non-admin key written into local agent configs; defaults to Admin Key"), agentKey),
++    row(t("Web Key"), t("Optional MAGPIE_WEB_KEY for routing traces, custom icons, plugins and archives"), webKey),
++    statRow,
++  );
++}
+diff --git a/internal/gui/backend.go b/internal/gui/backend.go
+index 07a6ad6..555d28d 100644
+--- a/internal/gui/backend.go
++++ b/internal/gui/backend.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/yetone/magpie/internal/egress"
+ 	"github.com/yetone/magpie/internal/filememo"
+ 	"github.com/yetone/magpie/internal/gateway"
++	"github.com/yetone/magpie/internal/library"
+ 	"github.com/yetone/magpie/internal/provider"
+ 	"github.com/yetone/magpie/internal/usage"
+ )
+@@ -47,6 +48,14 @@ func StopServing() { stopServing() }
+ // running from before an update, a magpie serve in a terminal), and the
+ // model lists kept warm.
+ func startBackend() (gw *gateway.Server) {
++	if CloudOnly {
++		// Cloud-only client: never bind a local gateway port, never start Bun
++		// plugin hosts, never poll vendors or run local check-ins/memory jobs.
++		go provider.KeepCloudSynced(backendCtx)
++		go library.KeepCloudLibrarySynced(backendCtx)
++		go agent.SyncCatalog()
++		return nil
++	}
+ 	gateway.Window = true // the routing this process serves is shown on its page
+ 	// a reading made here while another magpie serves (a Usage refresh
+ 	// beside `magpie serve`) is told to that one, where its rests are
+@@ -162,6 +171,9 @@ func serveGateway() *gateway.Server {
+ }
+ 
+ func serveGatewayLocked() *gateway.Server {
++	if CloudOnly {
++		return nil
++	}
+ 	if backendCtx.Err() != nil {
+ 		return nil
+ 	}
+diff --git a/internal/gui/update.go b/internal/gui/update.go
+index bde5262..7f9aea9 100644
+--- a/internal/gui/update.go
++++ b/internal/gui/update.go
+@@ -239,6 +239,10 @@ func updateDue(s settings.Settings, last, now time.Time) bool {
+ }
+ 
+ func (u *updater) start() {
++	if CloudOnly {
++		cloudUpdates.start()
++		return
++	}
+ 	u.behind = update.ReadBehind(Version)
+ 	u.place(runtime.GOOS, update.GUI)
+ 	gateway.SetRestarter(u.restartBesideAsked) // magpie update in a terminal
+@@ -1157,6 +1161,10 @@ func (u *updater) relang(version, lang string) {
+ }
+ 
+ func updateRoutes(mux *http.ServeMux, w Windows) {
++	if CloudOnly {
++		cloudUpdates.routes(mux, w)
++		return
++	}
+ 	// a page's word of the user's input, which a restart by itself waits
+ 	// for to end (inUseAt); open: a dialog is open
+ 	mux.HandleFunc("POST /api/update/using", func(rw http.ResponseWriter, r *http.Request) {
+diff --git a/internal/provider/group.go b/internal/provider/group.go
+index 5bdee6e..16a751c 100644
+--- a/internal/provider/group.go
++++ b/internal/provider/group.go
+@@ -2437,6 +2437,9 @@ func Unticked(id string) (Provider, string, bool) {
+ // levels (Group.Levels) offers those, and so does a group in it for its
+ // models. Held while a request holds the catalog (heldFrom).
+ func groupEntries(entries []Entry) []Entry {
++	if CloudOnly {
++		return cloudGroupEntries()
++	}
+ 	return heldFrom("group entries", entries, buildGroupEntries)
+ }
+ 
+diff --git a/internal/provider/models.go b/internal/provider/models.go
+index 6541471..4c82a0b 100644
+--- a/internal/provider/models.go
++++ b/internal/provider/models.go
+@@ -814,6 +814,9 @@ var newSoonEvery = 15 * time.Second
+ // account's fallback list until the Providers page was opened). It does
+ // nothing while one runs or within newSoonEvery of the last.
+ func FetchNewSoon(timeout time.Duration) {
++	if CloudOnly {
++		return
++	}
+ 	now := time.Now().UnixNano()
+ 	if now-newSoonAt.Load() < int64(newSoonEvery) || !fetchingNew.CompareAndSwap(false, true) {
+ 		return
+@@ -833,6 +836,9 @@ func FetchNewSoon(timeout time.Duration) {
+ // (#541: ten seconds and more of placeholders, an account at a time and
+ // behind start-up's own run). FetchingNew says when it is done.
+ func FetchNewBehind(timeout time.Duration) {
++	if CloudOnly {
++		return
++	}
+ 	if !fetchingNew.CompareAndSwap(false, true) {
+ 		return
+ 	}
+@@ -902,6 +908,9 @@ func FetchNew(timeout time.Duration) (missing bool) { return fetchNew(timeout, f
+ // fetchNew is FetchNew; patient for a page's background ask, which leaves
+ // an account that keeps failing longer (newFetchWait).
+ func fetchNew(timeout time.Duration, patient bool) (missing bool) {
++	if CloudOnly {
++		return false
++	}
+ 	newRunning.Add(1)
+ 	defer newRunning.Add(-1)
+ 	newFetches.Lock()
+@@ -4988,6 +4997,9 @@ func listedNames() listedModelNames {
+ 
+ // providerEntries is the catalog without its groups.
+ func providerEntries() []Entry {
++	if CloudOnly {
++		return cloudModelEntries()
++	}
+ 	return heldEntries(buildEntries)
+ }
+ 
+diff --git a/internal/provider/provider.go b/internal/provider/provider.go
+index 03263d6..9eceeb5 100644
+--- a/internal/provider/provider.go
++++ b/internal/provider/provider.go
+@@ -1458,6 +1458,9 @@ var AllBuiltAt atomic.Int64
+ func allProviders() []Provider {
+ 	AllBuilt.Add(1)
+ 	AllBuiltAt.Store(time.Now().UnixNano())
++	if CloudOnly {
++		return cloudProviders()
++	}
+ 	own := ownStored()
+ 	// the kept list is every build's: a list of this build's own, which
+ 	// the accounts are added to and ordered

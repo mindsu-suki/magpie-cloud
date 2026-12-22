@@ -1,0 +1,161 @@
+name: Cloud Client Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+  schedule:
+    # Check upstream yetone/magpie daily at 03:00 UTC (11:00 CST)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream yetone/magpie branch or commit SHA to build'
+        type: string
+        default: 'main'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cloud-client-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout cloud patch repository
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: Resolve upstream yetone/magpie commit
+        id: upstream
+        env:
+          REQ_REF: ${{ inputs.upstream_ref || 'main' }}
+        run: |
+          if [[ "$REQ_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            UP_SHA="$REQ_REF"
+          else
+            UP_SHA="$(git ls-remote https://github.com/yetone/magpie.git "refs/heads/${REQ_REF}" | awk '{print $1}')"
+            if [ -z "$UP_SHA" ]; then
+              UP_SHA="$(git ls-remote https://github.com/yetone/magpie.git "refs/tags/${REQ_REF}" | awk '{print $1}' | tail -n1)"
+            fi
+          fi
+          if [ -z "$UP_SHA" ]; then
+            echo "::error::Could not resolve upstream ref: ${REQ_REF}"
+            exit 1
+          fi
+          SELF_SHA="$(git -C self rev-parse --short HEAD)"
+          echo "sha=${UP_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short=${UP_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "self=${SELF_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Upstream ref ${REQ_REF} -> ${UP_SHA:0:7}; patch repo -> ${SELF_SHA}"
+
+      - name: Skip duplicate scheduled release
+        id: need
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_SHORT: ${{ steps.upstream.outputs.short }}
+          SELF_SHA: ${{ steps.upstream.outputs.self }}
+        run: |
+          LAST_BODY="$(gh release view --json body -q .body 2>/dev/null || true)"
+          if [ "${{ github.event_name }}" = "schedule" ] \
+             && echo "$LAST_BODY" | grep -q "upstream:${UP_SHORT}" \
+             && echo "$LAST_BODY" | grep -q "patch:${SELF_SHA}"; then
+            echo "Already released upstream:${UP_SHORT} with patch:${SELF_SHA}; skipping."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch upstream source
+        if: steps.need.outputs.build == 'true'
+        env:
+          UP_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          mkdir -p src
+          git -C src init
+          git -C src remote add origin https://github.com/yetone/magpie.git
+          git -C src fetch --depth=1 origin "$UP_SHA"
+          git -C src checkout --detach FETCH_HEAD
+
+      - name: Apply cloud-only overlay and patch
+        if: steps.need.outputs.build == 'true'
+        run: |
+          cp -r self/overlay/. src/
+          if ! git -C src apply --check ../self/cloud.patch; then
+            echo "::error::cloud.patch failed to apply cleanly on upstream yetone/magpie HEAD. Please update cloud.patch locally; the previous release remains untouched."
+            exit 1
+          fi
+          git -C src apply ../self/cloud.patch
+          echo "Applied overlay and cloud.patch cleanly."
+
+      - name: Set up Go
+        if: steps.need.outputs.build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache: true
+          cache-dependency-path: src/go.sum
+
+      - name: Run cloud-mode unit tests
+        if: steps.need.outputs.build == 'true'
+        working-directory: src
+        run: |
+          go test ./internal/cloudmode
+          go test ./internal/provider -run TestCloudSyncAndCatalogInjection
+          go test ./internal/agent -run TestCloudDirectAgentWiring
+          go test ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
+          go test ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudUpdaterCheckAndDownload'
+
+      - name: Pack assets and cross-compile Windows exe
+        if: steps.need.outputs.build == 'true'
+        working-directory: src
+        env:
+          VERSION: 1.0.${{ github.run_number }}
+        run: |
+          mkdir -p ../dist
+          TAGS="production grpcnotrace"
+          if go run ./build/assetpack internal/gui/assets internal/gui/assets.zip \
+             && go run ./build/datapack \
+             && go run ./build/chatpack internal/gateway/chatpage/chat-demo-v0.1.1.zip internal/gateway/chatpage/chat-demo.packed.zip; then
+            TAGS="$TAGS packedassets"
+            echo "Packed assets enabled."
+          else
+            echo "::warning::Asset packing failed; building without packedassets."
+          fi
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
+            go build -tags "$TAGS" -trimpath \
+            -ldflags="-s -w -H windowsgui -X main.version=${VERSION}" \
+            -o ../dist/magpie-cloud-windows-amd64.exe .
+          (cd ../dist && sha256sum magpie-cloud-windows-amd64.exe > SHA256SUMS)
+          ls -lh ../dist/
+
+      - name: Publish GitHub Release
+        if: steps.need.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 1.0.${{ github.run_number }}
+          UP_SHORT: ${{ steps.upstream.outputs.short }}
+          SELF_SHA: ${{ steps.upstream.outputs.self }}
+        run: |
+          cat > release-notes.md <<EOF
+          Cloud-only Magpie Windows client **v${VERSION}** (no local gateway, direct-to-cloud agent wiring).
+
+          - Upstream: \`yetone/magpie\` (\`upstream:${UP_SHORT}\`)
+          - Patch repo: \`patch:${SELF_SHA}\`
+          - Asset: \`magpie-cloud-windows-amd64.exe\` (verified via \`SHA256SUMS\`)
+
+          Update directly inside Magpie: **Settings → About → Version → Check**.
+          EOF
+          gh release create "v${VERSION}" \
+            dist/magpie-cloud-windows-amd64.exe \
+            dist/SHA256SUMS \
+            --title "v${VERSION}" \
+            --notes-file release-notes.md \
+            --latest
