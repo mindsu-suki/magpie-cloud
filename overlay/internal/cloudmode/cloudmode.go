@@ -73,13 +73,23 @@ func (c Config) Configured() bool {
 // File returns the path of cloud-mode.json.
 func File() string { return filepath.Join(settings.Dir(), "cloud-mode.json") }
 
+// loadStatEvery avoids calling os.Stat on every hot-path lookup (gateway.URL,
+// agentKey, IsTarget, IsCloudKey, cloudProxy middleware). Save updates the
+// cached entry immediately; external edits are picked up within a second.
+const loadStatEvery = time.Second
+
+type cachedConfig struct {
+	path      string
+	mod       time.Time
+	size      int64
+	checkedAt int64 // UnixNano of the last os.Stat check
+	ok        bool
+	cfg       Config
+}
+
 var (
-	cacheMu   sync.RWMutex
-	cachePath string
-	cacheMod  time.Time
-	cacheSize int64
-	cacheOK   bool
-	cacheCfg  Config
+	cacheMu  sync.Mutex
+	cachePtr atomic.Pointer[cachedConfig]
 
 	// lastHealthy records whether the most recent cloud sync/probe succeeded.
 	lastHealthy atomic.Bool
@@ -135,33 +145,61 @@ func Health() (ok bool, errMsg string, at time.Time) {
 	return ok, errMsg, at
 }
 
-// Load reads cloud-mode.json with stat-based caching so hot paths like
-// gateway.URL() and agent key checks stay cheap.
+// Load reads cloud-mode.json with a lock-free atomic fast path and throttled
+// stat checks so hot paths like gateway.URL() and agent key checks avoid
+// repeated Windows filesystem syscalls.
 func Load() Config {
 	p := File()
+	now := time.Now().UnixNano()
+	if cur := cachePtr.Load(); cur != nil && cur.path == p {
+		if now-cur.checkedAt < int64(loadStatEvery) {
+			return cur.cfg
+		}
+	}
+
 	fi, err := os.Stat(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cacheMu.Lock()
-			cachePath, cacheOK, cacheCfg = p, false, Config{}
+			cachePtr.Store(&cachedConfig{path: p, checkedAt: now})
 			cacheMu.Unlock()
+			return Config{}
+		}
+		if cur := cachePtr.Load(); cur != nil && cur.path == p && cur.ok {
+			return cur.cfg
 		}
 		return Config{}
 	}
-	cacheMu.RLock()
-	if cacheOK && cachePath == p && cacheMod.Equal(fi.ModTime()) && cacheSize == fi.Size() {
-		c := cacheCfg
-		cacheMu.RUnlock()
-		return c
+	if cur := cachePtr.Load(); cur != nil && cur.ok && cur.path == p && cur.mod.Equal(fi.ModTime()) && cur.size == fi.Size() {
+		cachePtr.CompareAndSwap(cur, &cachedConfig{
+			path:      cur.path,
+			mod:       cur.mod,
+			size:      cur.size,
+			checkedAt: now,
+			ok:        true,
+			cfg:       cur.cfg,
+		})
+		return cur.cfg
 	}
-	cacheMu.RUnlock()
+
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if cur := cachePtr.Load(); cur != nil && cur.ok && cur.path == p && cur.mod.Equal(fi.ModTime()) && cur.size == fi.Size() {
+		return cur.cfg
+	}
 
 	b, err := os.ReadFile(p)
 	if err != nil {
+		if cur := cachePtr.Load(); cur != nil && cur.path == p && cur.ok {
+			return cur.cfg
+		}
 		return Config{}
 	}
 	var c Config
 	if err := json.Unmarshal(b, &c); err != nil {
+		if cur := cachePtr.Load(); cur != nil && cur.path == p && cur.ok {
+			return cur.cfg
+		}
 		return Config{}
 	}
 	c.URL = normalizeQuiet(c.URL)
@@ -173,9 +211,14 @@ func Load() Config {
 	c.WebKey = strings.TrimSpace(c.WebKey)
 	c.WebBasicUser = strings.TrimSpace(c.WebBasicUser)
 
-	cacheMu.Lock()
-	cachePath, cacheMod, cacheSize, cacheOK, cacheCfg = p, fi.ModTime(), fi.Size(), true, c
-	cacheMu.Unlock()
+	cachePtr.Store(&cachedConfig{
+		path:      p,
+		mod:       fi.ModTime(),
+		size:      fi.Size(),
+		checkedAt: now,
+		ok:        true,
+		cfg:       c,
+	})
 	return c
 }
 
@@ -193,7 +236,7 @@ func Save(c Config) error {
 			return err
 		}
 		cacheMu.Lock()
-		cachePath, cacheOK, cacheCfg = p, false, Config{}
+		cachePtr.Store(&cachedConfig{path: p, checkedAt: time.Now().UnixNano()})
 		cacheMu.Unlock()
 		SetHealth(false, "")
 		return nil
@@ -232,11 +275,17 @@ func Save(c Config) error {
 	_ = os.Chmod(p, 0o600)
 
 	fi, _ := os.Stat(p)
-	cacheMu.Lock()
-	cachePath, cacheOK, cacheCfg = p, true, c
-	if fi != nil {
-		cacheMod, cacheSize = fi.ModTime(), fi.Size()
+	entry := &cachedConfig{
+		path:      p,
+		checkedAt: time.Now().UnixNano(),
+		ok:        true,
+		cfg:       c,
 	}
+	if fi != nil {
+		entry.mod, entry.size = fi.ModTime(), fi.Size()
+	}
+	cacheMu.Lock()
+	cachePtr.Store(entry)
 	cacheMu.Unlock()
 	return nil
 }
@@ -279,7 +328,7 @@ func IsCloudKey(k string) bool {
 		return false
 	}
 	c := Load()
-	for _, want := range []string{c.AdminKey, c.AgentKey} {
+	for _, want := range [2]string{c.AdminKey, c.AgentKey} {
 		if want != "" && len(k) == len(want) && subtle.ConstantTimeCompare([]byte(k), []byte(want)) == 1 {
 			return true
 		}
@@ -376,8 +425,9 @@ func allowPlainHTTP(host string) bool {
 	return false
 }
 
-// sharedTransport is reused across all cloud HTTP clients so TLS and HTTP/2
-// connections stay pooled instead of re-handshaking on every poll.
+// sharedTransport is reused across all cloud HTTP clients (including updater
+// requests) so TLS and HTTP/2 connections stay pooled instead of re-handshaking
+// on every poll. Larger socket buffers reduce syscall overhead on big payloads.
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -386,7 +436,15 @@ var sharedTransport = &http.Transport{
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: time.Second,
+	ReadBufferSize:        64 << 10,
+	WriteBufferSize:       64 << 10,
 	ForceAttemptHTTP2:     true,
+}
+
+// Transport returns the shared pooled HTTP/2 transport for callers that need
+// custom client settings such as Timeout: 0 (large downloads) or CheckRedirect.
+func Transport() *http.Transport {
+	return sharedTransport
 }
 
 // HTTPClient returns an HTTP client for cloud requests sharing the pooled

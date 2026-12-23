@@ -1,5 +1,5 @@
 diff --git a/internal/agent/alma.go b/internal/agent/alma.go
-index 6bc604c..d910b07 100644
+index 6bc604cd8..d910b07db 100644
 --- a/internal/agent/alma.go
 +++ b/internal/agent/alma.go
 @@ -47,6 +47,7 @@ import (
@@ -20,7 +20,7 @@ index 6bc604c..d910b07 100644
  // skey is a stash key of this computer's Alma ("alma.takeout") as this
  // side's.
 diff --git a/internal/agent/applied.go b/internal/agent/applied.go
-index 6442e2d..5124313 100644
+index 6442e2d76..512431397 100644
 --- a/internal/agent/applied.go
 +++ b/internal/agent/applied.go
 @@ -15,6 +15,7 @@ import (
@@ -41,7 +41,7 @@ index 6442e2d..5124313 100644
  			return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
  				Detail: a.Name + " was used at " + used.Format("15:04") + " but none of its requests reached magpie — one started before magpie set it up still runs on its old config: restart it"}
 diff --git a/internal/agent/gatewaykey.go b/internal/agent/gatewaykey.go
-index ce84aa8..0a26c2c 100644
+index ce84aa800..0a26c2c1e 100644
 --- a/internal/agent/gatewaykey.go
 +++ b/internal/agent/gatewaykey.go
 @@ -9,6 +9,7 @@ import (
@@ -142,10 +142,10 @@ index ce84aa8..0a26c2c 100644
  		return true
  	}
 diff --git a/internal/agent/reach.go b/internal/agent/reach.go
-index beec4f8..ea547e6 100644
+index beec4f89e..6f41144dc 100644
 --- a/internal/agent/reach.go
 +++ b/internal/agent/reach.go
-@@ -2,6 +2,7 @@ package agent
+@@ -2,10 +2,12 @@ package agent
  
  import (
  	"cmp"
@@ -153,7 +153,12 @@ index beec4f8..ea547e6 100644
  	"crypto/rand"
  	"crypto/tls"
  	"encoding/hex"
-@@ -16,6 +17,7 @@ import (
+ 	"encoding/json"
++	"io"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
+@@ -16,6 +18,7 @@ import (
  	"sync"
  	"time"
  
@@ -161,12 +166,12 @@ index beec4f8..ea547e6 100644
  	"github.com/yetone/magpie/internal/gateway"
  	"github.com/yetone/magpie/internal/lazyre"
  	"github.com/yetone/magpie/internal/netproxy"
-@@ -61,6 +63,19 @@ func realReachProbe(base string) bool {
+@@ -61,6 +64,20 @@ func realReachProbe(base string) bool {
  var magpieProbe = realMagpieProbe
  
  func realMagpieProbe(base string) bool {
 +	if cloudmode.IsTarget(base) {
-+		c := &http.Client{Timeout: 5 * time.Second}
++		c := cloudmode.HTTPClient(5 * time.Second)
 +		req, err := cloudmode.NewRequest(context.Background(), http.MethodGet, base, "/v1/models", cloudmode.EffectiveAgentKey())
 +		if err != nil {
 +			return false
@@ -175,13 +180,14 @@ index beec4f8..ea547e6 100644
 +		if err != nil {
 +			return false
 +		}
++		_, _ = io.CopyN(io.Discard, res.Body, 4096)
 +		res.Body.Close()
 +		return res.StatusCode == http.StatusOK
 +	}
  	c := &http.Client{Timeout: 3 * time.Second}
  	u, nonce := selfAsk(base)
  	res, err := c.Get(u)
-@@ -454,7 +469,7 @@ func wslMovedFrom(base string) (to, name string) {
+@@ -454,7 +471,7 @@ func wslMovedFrom(base string) (to, name string) {
  // through a proxy that doesn't pass them on to it, while the gateway
  // answers here; nil when they get there, or it isn't known yet.
  func (a *Agent) proxied(on Field, now string) *Drift {
@@ -190,7 +196,7 @@ index beec4f8..ea547e6 100644
  		return nil
  	}
  	// with no proxy in the way, nothing is tried; with one, both are asked
-@@ -481,6 +496,9 @@ func (a *Agent) proxied(on Field, now string) *Drift {
+@@ -481,6 +498,9 @@ func (a *Agent) proxied(on Field, now string) *Drift {
  // answeredWithin, so one seen in that stretch before the answer may have
  // been it.
  func (a *Agent) answeredElsewhere(on Field, now string, applied time.Time) *Drift {
@@ -200,8 +206,58 @@ index beec4f8..ea547e6 100644
  	at, to, status := a.Answered(applied)
  	if at.IsZero() || !at.After(started) || !at.After(applied) {
  		return nil
+diff --git a/internal/appdir/follow.go b/internal/appdir/follow.go
+index bd0079f43..c192a3072 100644
+--- a/internal/appdir/follow.go
++++ b/internal/appdir/follow.go
+@@ -40,6 +40,8 @@ type envVal struct {
+ 
+ var follow struct {
+ 	sync.Mutex
++	// vars is nil until the first lookupEnv starts the follow; a non-nil
++	// map (empty when there is no registry) means it has started.
+ 	vars map[string]*followed
+ }
+ 
+@@ -52,18 +54,21 @@ type followed struct {
+ 	at  time.Time
+ }
+ 
+-func init() { followStart() }
+-
+ // followStart notes which agent variables came from the registry: those
+-// whose value in magpie's environment is the registry's now.
++// whose value in magpie's environment is the registry's now. Started lazily
++// on first lookupEnv so launches that read no agent variable skip ~400
++// Windows registry opens before main.
+ func followStart() {
+ 	follow.Lock()
+ 	defer follow.Unlock()
+-	follow.vars = nil
++	followStartLocked()
++}
++
++func followStartLocked() {
++	follow.vars = map[string]*followed{}
+ 	if regEnv == nil {
+ 		return
+ 	}
+-	follow.vars = map[string]*followed{}
+ 	now := time.Now()
+ 	for _, name := range agentenv.Vars {
+ 		v, ok := os.LookupEnv(name)
+@@ -79,6 +84,9 @@ func followStart() {
+ func lookupEnv(name string) (string, bool) {
+ 	follow.Lock()
+ 	defer follow.Unlock()
++	if follow.vars == nil {
++		followStartLocked()
++	}
+ 	f := follow.vars[name]
+ 	v, ok := os.LookupEnv(name)
+ 	if f == nil {
 diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
-index 2acf665..ee56df7 100644
+index 09478c087..d8a05f67f 100644
 --- a/internal/gateway/gateway.go
 +++ b/internal/gateway/gateway.go
 @@ -31,6 +31,7 @@ import (
@@ -223,7 +279,7 @@ index 2acf665..ee56df7 100644
  	// the last address's URL, kept: every agent's wiring asks for it,
  	// dozens of times a page's list of agents, and each parsed the
 diff --git a/internal/gui/api.go b/internal/gui/api.go
-index 32f8e02..3c9ac96 100644
+index 407b19cbc..2829e331b 100644
 --- a/internal/gui/api.go
 +++ b/internal/gui/api.go
 @@ -37,6 +37,7 @@ import (
@@ -234,7 +290,7 @@ index 32f8e02..3c9ac96 100644
  	"github.com/yetone/magpie/internal/codexcat"
  	"github.com/yetone/magpie/internal/desktopiso"
  	"github.com/yetone/magpie/internal/filememo"
-@@ -1689,7 +1690,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+@@ -1694,7 +1695,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
  		// is drawn from the start, not held back until providers has come
  		// in (#1519's read waits for the agents); only this process's own,
  		// for one served by another magpie is the providers' read to find
@@ -248,7 +304,7 @@ index 32f8e02..3c9ac96 100644
  			side := map[string]any{"url": gateway.URL(), "running": true, "boot": true}
  			// and MAGPIE_PUBLIC_URL while other machines are let in, which
  			// a page they open (magpie web) shows instead (noahhrreion on
-@@ -2252,6 +2258,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+@@ -2257,6 +2263,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
  	gatewayFixRoutes(mux)
  	gatewayPauseRoutes(mux)
  	gatewayModeRoutes(mux)
@@ -256,7 +312,7 @@ index 32f8e02..3c9ac96 100644
  	if !isWeb(w) {
  		appPageRoutes(mux)
  		remoteRoutes(mux, w)
-@@ -4485,7 +4492,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+@@ -4513,7 +4520,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
  	speedsAPI(mux)
  	modelPriceRoutes(mux)
  	devListen(mux)
@@ -265,11 +321,110 @@ index 32f8e02..3c9ac96 100644
  }
  
  // noFramedAPI turns away a request for /api that no page of the window's
+diff --git a/internal/gui/app.go b/internal/gui/app.go
+index 60ac0f78a..e897f5bfe 100644
+--- a/internal/gui/app.go
++++ b/internal/gui/app.go
+@@ -359,6 +359,9 @@ func windowsOptions() application.WindowsOptions {
+ 	disabled, enabled, other := webView2Args(webview2env.Args)
+ 	disabled = sharedFrameProcess(disabled, enabled)
+ 	disabled = occlusionOff(disabled, enabled)
++	if CloudOnly {
++		disabled, other = cloudLowMemArgs(disabled, enabled, other)
++	}
+ 	return application.WindowsOptions{
+ 		DisableQuitOnLastWindowClosed: true,
+ 		WebviewUserDataPath:           appdir.WebView(),
+@@ -570,7 +573,7 @@ func Run(version string, showMain bool, link string) error {
+ 	// made-again path hasn't been run in a real window there.
+ 	if !panelOnFirstOpen(runtime.GOOS) {
+ 		h.panel = h.makePanel()
+-	} else {
++	} else if !CloudOnly {
+ 		// unless it is opened here: then it is made a moment after start,
+ 		// so the first click finds its page drawn, not loading (panelAhead)
+ 		h.makePanelAhead(panelAheadAfter)
 diff --git a/internal/gui/assets/app.js b/internal/gui/assets/app.js
-index 915bfab..7a7c262 100644
+index 73bb7239d..48e4b9b79 100644
 --- a/internal/gui/assets/app.js
 +++ b/internal/gui/assets/app.js
-@@ -23238,6 +23238,19 @@ function renderSideGw(g) {
+@@ -6308,13 +6308,22 @@ function providersWhileFetching() {
+     if (!(view === "providers" || rtView(view) || providersPage(view)) || editing !== null || adding || document.hidden) return;
+     let next;
+     try { next = await api("providers"); } catch { providersWhileFetching(); return; }
+-    const json = (p) => JSON.stringify({ ...p, fetching: false, gateway: { ...p.gateway, calls: 0 } });
+-    if (json(next) !== json(providers)) {
++    // one canonical JSON per poll: the list on hand keeps its stamp until
++    // another takes its place, so an unchanged poll weighs the answer alone
++    const stamp = (p) => {
++      if (p !== providersWhileFetching.canonFor) {
++        providersWhileFetching.canonFor = p;
++        providersWhileFetching.canon = JSON.stringify({ ...p, fetching: false, gateway: { ...p.gateway, calls: 0 } });
++      }
++      return providersWhileFetching.canon;
++    };
++    const was = stamp(providers);
++    if (stamp(next) !== was) {
+       // a reload that failed says nothing about the lists being in: it is
+       // asked again too, as loadProviders would have
+       try { await loadProviders(); } catch { providersWhileFetching(); }
+     }
+-    else { providers.fetching = next.fetching; providersWhileFetching(); }
++    else { providers.fetching = next.fetching; providersWhileFetching.canonFor = providers; providersWhileFetching(); }
+   }, 2500);
+ }
+ 
+@@ -7242,7 +7251,7 @@ function renderArchive() {
+       archiveSaving = true;
+       renderArchive();
+       api("settings/archive", { on: !providers.gateway.archive?.on })
+-        .then((na) => { providers.gateway.archive = na; })
++        .then((na) => { providers.gateway.archive = na; providersWhileFetching.canonFor = null; })
+         .catch(statusTErr)
+         .finally(() => { archiveSaving = false; renderArchive(); });
+     };
+@@ -15865,6 +15874,17 @@ let quotasSentAt = 0;
+ let quotasReading = false;
+ let quotaRefreshVersion = 0;
+ const quotaRefreshVersions = new Map();
++// A poll's answer is serialized once: the stamp of the list on hand is
++// kept until another list takes its place, so an unchanged read compares
++// without serializing what is drawn again, and renders nothing anew.
++const stampOf = () => {
++  let held = null, canon = null;
++  return (list) => {
++    if (list !== held) { held = list; canon = JSON.stringify(list); }
++    return canon;
++  };
++};
++const quotasStamp = stampOf(), quotaHistStamp = stampOf();
+ function loadQuotas(asked, again) {
+   const r = (a) => (a === "all" ? 2 : +!!a);
+   if (quotasLoading && r(asked) <= r(quotasLoading.asked)) return quotasLoading;
+@@ -15888,9 +15908,11 @@ function loadQuotas(asked, again) {
+       // Whole-page reads are serialized; no older one still needs these
+       // markers. A card reply must not retire them while a GET is pending.
+       for (const [key, version] of quotaRefreshVersions) if (version <= began) quotaRefreshVersions.delete(key);
+-      same = !!again && !!quotas && JSON.stringify(q || []) === JSON.stringify(quotas);
++      const was = quotasStamp(quotas);
++      const canon = quotasStamp(q);
++      same = !!quotas && canon === was;
+       quotas = q || []; quotasAt = Date.now(); quotasKept = false;
+-      if (mode === "panel") try { localStorage.setItem("magpie.panelQuotas", JSON.stringify(quotas)); } catch {}
++      if (mode === "panel" && !same) try { localStorage.setItem("magpie.panelQuotas", canon); } catch {}
+     }, () => { quotas = quotas || []; quotasKept = reading = false; })
+     .finally(() => {
+       if (quotasLoading === p) quotasLoading = null;
+@@ -15938,7 +15960,7 @@ let quotaHistSeq = 0, quotaHistV = 0;
+ function loadQuotaHist() {
+   const seq = ++quotaHistSeq;
+   return api("usage/quotas/history?days=45").then((h) => {
+-    if (seq !== quotaHistSeq || !h || quotaHistV && JSON.stringify(h) === JSON.stringify(quotaHist)) return;
++    if (seq !== quotaHistSeq || !h || quotaHistV && quotaHistStamp(h) === quotaHistStamp(quotaHist)) return;
+     quotaHist = h; quotaHistV++;
+     if (quotas) renderQuotas(true);
+   }, () => {});
+@@ -23126,6 +23148,19 @@ function renderSideGw(g) {
    if (!b) return;
    if (g) sideGwAt = g;
    g = sideGwAt;
@@ -289,7 +444,7 @@ index 915bfab..7a7c262 100644
    b.hidden = !g?.url;
    if (b.hidden) return;
    // a page other machines open (magpie web) says where they reach it,
-@@ -23255,7 +23268,15 @@ function renderSideGw(g) {
+@@ -23143,7 +23178,15 @@ function renderSideGw(g) {
    b.title = (g.running ? t("Gateway") + " " + url : url) + (web || url == g.url ? "" : " · " + g.url);
  }
  if (mode === "window") {
@@ -307,10 +462,10 @@ index 915bfab..7a7c262 100644
    tabletQuery.addEventListener?.("change", layoutNav);
    layoutNav();
 diff --git a/internal/gui/assets/i18n.js b/internal/gui/assets/i18n.js
-index bec0f40..26c86ae 100644
+index b1902138e..1545e8132 100644
 --- a/internal/gui/assets/i18n.js
 +++ b/internal/gui/assets/i18n.js
-@@ -477,6 +477,44 @@ const I18N = {
+@@ -505,6 +505,44 @@ const I18N = {
      "Browser access": "浏览器访问",
      "Open magpie in a browser": "在浏览器中打开 magpie",
      "Another magpie": "另一个 magpie",
@@ -355,7 +510,7 @@ index bec0f40..26c86ae 100644
      "Type the other magpie’s address": "请输入另一个 magpie 的地址",
      "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "请输入那个 magpie 的密钥：它打印的链接里的 k=，或它的 MAGPIE_WEB_KEY",
      "Passkeys": "通行密钥",
-@@ -7356,6 +7394,20 @@ const I18N = {
+@@ -7469,6 +7507,20 @@ const I18N = {
      "Browser access": "瀏覽器存取",
      "Open magpie in a browser": "在瀏覽器中開啟 magpie",
      "Another magpie": "另一個 magpie",
@@ -377,7 +532,7 @@ index bec0f40..26c86ae 100644
      "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "請輸入那個 magpie 的金鑰：它印出的連結中的 k=，或它的 MAGPIE_WEB_KEY",
      "Passkeys": "通行金鑰",
 diff --git a/internal/gui/assets/index.html b/internal/gui/assets/index.html
-index a83a352..a698bd7 100644
+index b41d0661c..891dc1e15 100644
 --- a/internal/gui/assets/index.html
 +++ b/internal/gui/assets/index.html
 @@ -512,6 +512,8 @@
@@ -390,7 +545,7 @@ index a83a352..a698bd7 100644
        <div class="row pref">
          <div class="who"><div class="name" data-t>Proxy</div><div class="sub" id="proxySub"></div></div>
 diff --git a/internal/gui/assets/plugins/gateway/settings.js b/internal/gui/assets/plugins/gateway/settings.js
-index 5f29631..93b5b72 100644
+index 5f296314e..7e975ed07 100644
 --- a/internal/gui/assets/plugins/gateway/settings.js
 +++ b/internal/gui/assets/plugins/gateway/settings.js
 @@ -211,6 +211,7 @@ function corsSays(m) {
@@ -401,7 +556,7 @@ index 5f29631..93b5b72 100644
    renderWebPage(); // Browser access, the section under this one
    renderRemote(); // Another magpie, under that
    const box = $("#corsList");
-@@ -1079,3 +1080,189 @@ function renderRemote(asked) {
+@@ -1079,3 +1080,196 @@ function renderRemote(asked) {
    }
    box.replaceChildren(row(t("Address"), addr), row(t("Key"), ...tools));
  }
@@ -430,7 +585,14 @@ index 5f29631..93b5b72 100644
 +  head.hidden = box.hidden = !on;
 +  if (!on) return;
 +  hideLocalGatewayRows();
-+  if (!asked) api("cloud").then((r) => { cloudUiState = r; renderCloud(true); if (typeof renderSideGw === "function") renderSideGw({ url: r.url, running: r.ok, cloud: true, configured: r.configured }); }).catch(() => {});
++  if (!asked) api("cloud").then((r) => {
++    const prev = cloudUiState ? JSON.stringify(cloudUiState) : "";
++    const next = JSON.stringify(r);
++    cloudUiState = r;
++    if (typeof renderSideGw === "function") renderSideGw({ url: r.url, running: r.ok, cloud: true, configured: r.configured });
++    const focused = box.contains(document.activeElement) && document.activeElement?.tagName === "INPUT";
++    if (next !== prev && !focused) renderCloud(true);
++  }).catch(() => {});
 +  const s = cloudUiState;
 +  if (!s) return;
 +  const row = (name, sub, ...tools) => {
@@ -591,8 +753,30 @@ index 5f29631..93b5b72 100644
 +    statRow,
 +  );
 +}
+diff --git a/internal/gui/assets/plugins/usage/page.js b/internal/gui/assets/plugins/usage/page.js
+index 193290fc4..5ea7c7938 100644
+--- a/internal/gui/assets/plugins/usage/page.js
++++ b/internal/gui/assets/plugins/usage/page.js
+@@ -6951,10 +6951,15 @@ function refreshUsage(now = false) {
+           const u = await readOnce("usage?period=" + encodeURIComponent(p) + usageViaQ() + usageZoneQ());
+           if (read === usageRead && view === "usage" && usageTab === "usage" && p === period && v === usageVia) {
+             usageFor = k;
+-            if (JSON.stringify(u) !== JSON.stringify(usage)) { usage = u; renderUsage(); }
++            const stamp = (x) => {
++              if (x !== refreshUsage.canonFor) { refreshUsage.canonFor = x; refreshUsage.canon = JSON.stringify(x); }
++              return refreshUsage.canon;
++            };
++            const was = stamp(usage);
++            if (stamp(u) !== was) { usage = u; renderUsage(); }
+             // this read claimed the newest one: a pick it superseded had put the
+             // skeleton up, and the figures on hand are what ends it
+-            else if ($("#view-usage").classList.contains("loading")) renderUsage();
++            else { refreshUsage.canonFor = usage; if ($("#view-usage").classList.contains("loading")) renderUsage(); }
+           }
+         }
+         await q;
 diff --git a/internal/gui/backend.go b/internal/gui/backend.go
-index 07a6ad6..14cfe33 100644
+index 07a6ad642..14cfe3318 100644
 --- a/internal/gui/backend.go
 +++ b/internal/gui/backend.go
 @@ -13,6 +13,8 @@ import (
@@ -630,8 +814,286 @@ index 07a6ad6..14cfe33 100644
  	if backendCtx.Err() != nil {
  		return nil
  	}
+diff --git a/internal/gui/bark_daily.go b/internal/gui/bark_daily.go
+index 6c54970f2..3382627a8 100644
+--- a/internal/gui/bark_daily.go
++++ b/internal/gui/bark_daily.go
+@@ -11,7 +11,9 @@ import (
+ 	"time"
+ 
+ 	"github.com/yetone/magpie/internal/bark"
++	"github.com/yetone/magpie/internal/beat"
+ 	"github.com/yetone/magpie/internal/chatpush"
++	"github.com/yetone/magpie/internal/filememo"
+ 	"github.com/yetone/magpie/internal/provider"
+ 	"github.com/yetone/magpie/internal/settings"
+ 	"github.com/yetone/magpie/internal/usage"
+@@ -183,21 +185,41 @@ func barkSummary(ctx context.Context, now time.Time) (title, body string) {
+ 		provider.NearLimits(qs, pct, s.BalanceAlert, now), s.BalanceAlert, s.QuotaLeft, now)
+ }
+ 
++// barkIdleEvery is how often watchBarkDaily wakes with no channel set, for a
++// write filememo's Watch missed.
++var barkIdleEvery = 15 * time.Minute
++
++func barkDailyConfigured(s settings.Settings) bool {
++	return s.BarkDaily != "" && len(channels(s)) > 0
++}
++
+ // watchBarkDaily pushes the daily summary at the time Settings names, to
+ // every channel it has, until ctx ends. A summary one channel took is not
+-// sent again for another that failed.
++// sent again for another that failed. With no channel set it waits for a
++// settings change rather than waking every minute to parse settings (#3185).
+ func watchBarkDaily(ctx context.Context) {
+ 	d := &barkDaily{path: filepath.Join(settings.Dir(), "bark-daily.json")}
+-	t := time.NewTicker(time.Minute)
+-	defer t.Stop()
+ 	for {
++		// subscribe before the read so a write that races it still wakes us
++		written := filememo.Written()
++		s := settings.Shared()
++		if !barkDailyConfigured(s) {
++			select {
++			case <-ctx.Done():
++				return
++			case <-written:
++			case <-beat.Next(barkIdleEvery):
++			}
++			continue
++		}
++		now := time.Now()
++		d.step(now, s, func() (string, string) { return barkSummary(ctx, now) }, func(title, body string) error {
++			return pushAll(ctx, channels(settings.Shared()), title, body)
++		})
+ 		select {
+ 		case <-ctx.Done():
+ 			return
+-		case now := <-t.C:
+-			d.step(now, settings.Load(), func() (string, string) { return barkSummary(ctx, now) }, func(title, body string) error {
+-				return pushAll(ctx, channels(settings.Load()), title, body)
+-			})
++		case <-beat.Next(time.Minute):
+ 		}
+ 	}
+ }
+diff --git a/internal/gui/lightweight.go b/internal/gui/lightweight.go
+index 3bd863cb1..80ea21e03 100644
+--- a/internal/gui/lightweight.go
++++ b/internal/gui/lightweight.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/wailsapp/wails/v3/pkg/application"
+ 	"github.com/wailsapp/wails/v3/pkg/events"
+ 
++	"github.com/yetone/magpie/internal/beat"
+ 	"github.com/yetone/magpie/internal/omarchy"
+ 	"github.com/yetone/magpie/internal/settings"
+ )
+@@ -240,11 +241,17 @@ func (h *host) whenLoaded(w *application.WebviewWindow, fn func()) {
+ func (h *host) lighten() {
+ 	<-h.ready
+ 	var ticks [2]int // the main window's, the panel's
+-	for range time.Tick(lightEvery) {
++	for {
++		<-beat.Next(lightEvery)
+ 		// a magpie that handed the gateway to the new version lets its
+ 		// hidden pages go as lightweight mode does: their polls kept it
+ 		// asking for usage beside the new one while it drained (#4938)
+-		on := settings.Load().LightweightOn() || handedOver.Load()
++		on := settings.Shared().LightweightOn() || handedOver.Load()
++		// with the mode off there is nothing to let go: no dispatch to the
++		// main thread on the beat, an idle magpie left alone (#3185)
++		if !lightLook(on, &ticks) {
++			continue
++		}
+ 		var let []*application.WebviewWindow
+ 		h.winMu.Lock()
+ 		application.InvokeSync(func() {
+diff --git a/internal/gui/lightweight_rule.go b/internal/gui/lightweight_rule.go
+index 1aca390ca..0cb840302 100644
+--- a/internal/gui/lightweight_rule.go
++++ b/internal/gui/lightweight_rule.go
+@@ -20,6 +20,18 @@ const (
+ 	lightTicks = 2
+ )
+ 
++// lightLook says whether the closed windows are to be looked at on the main
++// thread this beat. With lightweight mode off (and the gateway not handed
++// over) there is nothing to let go, so the look — a dispatch to the main
++// thread — is skipped and the counts start over (#3185).
++func lightLook(on bool, ticks *[2]int) bool {
++	if !on {
++		*ticks = [2]int{}
++		return false
++	}
++	return true
++}
++
+ // lightStep is one look at a window: ticks is how many looks in a row have
+ // found it closed before this one. It says that count now and whether the
+ // window's webview is to go. With the mode off, or the window shown, the
+diff --git a/internal/gui/mainwindow.go b/internal/gui/mainwindow.go
+index 62629a718..6bb961929 100644
+--- a/internal/gui/mainwindow.go
++++ b/internal/gui/mainwindow.go
+@@ -87,6 +87,9 @@ func (h *host) hideMain() {
+ 		}
+ 	})
+ 	h.dock(settings.Load(), false)
++	if CloudOnly {
++		cloudReleaseMemorySoon()
++	}
+ }
+ 
+ // leaveFullscreenThenHide takes the closed full-screen window out of full
+diff --git a/internal/gui/memtarget_windows.go b/internal/gui/memtarget_windows.go
+index 73e75912b..38c77ab83 100644
+--- a/internal/gui/memtarget_windows.go
++++ b/internal/gui/memtarget_windows.go
+@@ -6,7 +6,9 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"reflect"
++	"sync"
+ 	"syscall"
++	"time"
+ 	"unsafe"
+ 
+ 	"github.com/wailsapp/wails/v3/pkg/application"
+@@ -25,23 +27,97 @@ import (
+ // normal as it is shown. The page stays loaded and running, unlike
+ // lightweight mode, which lets the webview go.
+ 
+-// lowWhileHidden sets w's memory target on each hide and show, and on the
+-// low one once its first page has come while it is still hidden (a window
+-// made hidden, as both are at the start, is never sent a hide).
++// blurLowAfter is how long an unfocused main window waits before dropping
++// WebView2 to its low memory target, avoiding thrash on brief alt-tabs.
++const blurLowAfter = 15 * time.Second
++
++// lowWhileHidden sets w's memory target on hide, minimise, show, restore,
++// debounced blur (for the main window), and once its first page finishes
++// loading while out of sight.
+ func lowWhileHidden(w *application.WebviewWindow) {
+-	set := func(low bool) {
++	var (
++		hasApplied bool
++		appliedLow bool
++		timerMu    sync.Mutex
++		blurTimer  *time.Timer
++	)
++	cancelBlur := func() {
++		timerMu.Lock()
++		if blurTimer != nil {
++			blurTimer.Stop()
++			blurTimer = nil
++		}
++		timerMu.Unlock()
++	}
++	apply := func(low, force bool) {
+ 		application.InvokeAsync(func() {
+-			if low && w.IsVisible() {
+-				return // shown again meanwhile
++			if low && w.IsVisible() && !w.IsMinimised() && w.IsFocused() {
++				return // shown/focused again meanwhile
++			}
++			if !low && (!w.IsVisible() || w.IsMinimised()) {
++				return
++			}
++			if !force && hasApplied && appliedLow == low {
++				return
+ 			}
+ 			if err := memoryTarget(w, low); err != nil {
+ 				log.Printf("webview memory target (%s window): %v", w.Name(), err)
++				return
+ 			}
++			hasApplied, appliedLow = true, low
+ 		})
+ 	}
+-	w.OnWindowEvent(events.Windows.WindowHide, func(*application.WindowEvent) { set(true) })
+-	w.OnWindowEvent(events.Windows.WindowShow, func(*application.WindowEvent) { set(false) })
+-	w.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) { set(true) })
++	lowNow := func() {
++		cancelBlur()
++		apply(true, false)
++	}
++	normalNow := func() {
++		cancelBlur()
++		apply(false, false)
++	}
++	w.OnWindowEvent(events.Windows.WindowHide, func(*application.WindowEvent) { lowNow() })
++	w.OnWindowEvent(events.Windows.WindowMinimise, func(*application.WindowEvent) { lowNow() })
++	w.OnWindowEvent(events.Windows.WindowShow, func(*application.WindowEvent) { normalNow() })
++	w.OnWindowEvent(events.Windows.WindowUnMinimise, func(*application.WindowEvent) { normalNow() })
++	w.OnWindowEvent(events.Windows.WindowRestore, func(*application.WindowEvent) { normalNow() })
++	w.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
++		application.InvokeAsync(func() {
++			if w.IsVisible() && !w.IsMinimised() {
++				return
++			}
++			if err := memoryTarget(w, true); err != nil {
++				log.Printf("webview memory target (%s window): %v", w.Name(), err)
++				return
++			}
++			hasApplied, appliedLow = true, true
++		})
++	})
++	if w.Name() == "main" {
++		scheduleBlur := func() {
++			timerMu.Lock()
++			if blurTimer != nil {
++				blurTimer.Stop()
++			}
++			blurTimer = time.AfterFunc(blurLowAfter, func() {
++				application.InvokeAsync(func() {
++					if !w.IsVisible() || w.IsMinimised() || !w.IsFocused() {
++						if !hasApplied || !appliedLow {
++							if err := memoryTarget(w, true); err != nil {
++								log.Printf("webview memory target (%s window): %v", w.Name(), err)
++								return
++							}
++							hasApplied, appliedLow = true, true
++						}
++					}
++				})
++			})
++			timerMu.Unlock()
++		}
++		w.OnWindowEvent(events.Windows.WindowInactive, func(*application.WindowEvent) { scheduleBlur() })
++		w.OnWindowEvent(events.Windows.WindowKillFocus, func(*application.WindowEvent) { scheduleBlur() })
++		w.OnWindowEvent(events.Windows.WindowActive, func(*application.WindowEvent) { normalNow() })
++		w.OnWindowEvent(events.Windows.WindowSetFocus, func(*application.WindowEvent) { normalNow() })
++	}
+ }
+ 
+ // WebView2's COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL values.
+diff --git a/internal/gui/sessions.go b/internal/gui/sessions.go
+index b416a4a02..05019d604 100644
+--- a/internal/gui/sessions.go
++++ b/internal/gui/sessions.go
+@@ -1145,6 +1145,11 @@ func warmStart() {
+ // Turned on later, a page's first ask reads what it needs.
+ func warmSteps() []func() {
+ 	sess, use := pageShown("sessions"), pageShown("usage")
++	if CloudOnly {
++		// In cloud-only mode, /api/usage* is proxied straight to the cloud server,
++		// so warming the local gateway usage ledger wastes memory.
++		use = false
++	}
+ 	var steps []func()
+ 	if sess || use {
+ 		steps = append(steps, func() { warmStats(0, 30) })
+@@ -1152,7 +1157,7 @@ func warmSteps() []func() {
+ 	if use {
+ 		steps = append(steps, func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) })
+ 	}
+-	if sess || use {
++	if !CloudOnly && (sess || use) {
+ 		steps = append(steps, func() {
+ 			if slices.ContainsFunc(statsFor(0).Keys, func(k string) bool { return strings.HasPrefix(k, "codex:") }) {
+ 				underTightGC(warmCodexEffort)
 diff --git a/internal/gui/update.go b/internal/gui/update.go
-index bde5262..7f9aea9 100644
+index bde526258..7f9aea917 100644
 --- a/internal/gui/update.go
 +++ b/internal/gui/update.go
 @@ -239,6 +239,10 @@ func updateDue(s settings.Settings, last, now time.Time) bool {
@@ -656,11 +1118,265 @@ index bde5262..7f9aea9 100644
  	// a page's word of the user's input, which a restart by itself waits
  	// for to end (inUseAt); open: a dialog is open
  	mux.HandleFunc("POST /api/update/using", func(rw http.ResponseWriter, r *http.Request) {
+diff --git a/internal/gui/webview2.go b/internal/gui/webview2.go
+index 7374818b3..565c75cf9 100644
+--- a/internal/gui/webview2.go
++++ b/internal/gui/webview2.go
+@@ -142,6 +142,48 @@ func occlusionOff(disabled, enabled []string) []string {
+ 	return addFeatures(disabled, webViewOcclusion)
+ }
+ 
++var cloudDisabledFeatures = []string{
++	"MediaRouter",
++	"OptimizationHints",
++	"TranslateUI",
++	"AutofillServerCommunication",
++	"BackForwardCache",
++	"InterestFeedContentSuggestions",
++}
++
++var cloudBrowserSwitches = []string{
++	"--disable-background-networking",
++	"--disable-component-update",
++	"--disable-gpu-memory-buffer-video-frames",
++}
++
++// cloudLowMemArgs appends conservative, non-visual Chromium trimmings for
++// cloud-only Windows builds while preserving GPU rendering, backdrop-filter
++// blur, and any feature or switch explicitly set by the user.
++func cloudLowMemArgs(disabled, enabled, other []string) ([]string, []string) {
++	for _, f := range cloudDisabledFeatures {
++		if !slices.Contains(enabled, f) && !slices.Contains(disabled, f) {
++			disabled = append(disabled, f)
++		}
++	}
++	hasSwitch := func(flag string) bool {
++		want, _, _ := strings.Cut(flag, "=")
++		for _, a := range other {
++			k, _, _ := strings.Cut(a, "=")
++			if k == want {
++				return true
++			}
++		}
++		return false
++	}
++	for _, flag := range cloudBrowserSwitches {
++		if !hasSwitch(flag) {
++			other = append(other, flag)
++		}
++	}
++	return disabled, other
++}
++
+ // addFeatures adds a comma list's features to have, each once.
+ func addFeatures(have []string, list string) []string {
+ 	for _, f := range strings.Split(strings.Trim(list, `"`), ",") {
+diff --git a/internal/library/borrow.go b/internal/library/borrow.go
+index c1248924b..dac61af9d 100644
+--- a/internal/library/borrow.go
++++ b/internal/library/borrow.go
+@@ -737,6 +737,9 @@ func UseRemoteLibrary(ctx context.Context, id string) (*BorrowResult, error) {
+ // on.
+ func UseRemoteLibraries(ctx context.Context) {
+ 	for _, id := range slices.Sorted(maps.Keys(BorrowedOn())) {
++		if id == CloudBorrowID {
++			continue
++		}
+ 		borrowRemoteIfDue(ctx, id)
+ 	}
+ }
+diff --git a/internal/library/instructions.go b/internal/library/instructions.go
+index 1f26ea164..774662cc6 100644
+--- a/internal/library/instructions.go
++++ b/internal/library/instructions.go
+@@ -1463,23 +1463,25 @@ var linkSeen struct {
+ func SyncLinked() (*Result, error) {
+ 	mu.Lock()
+ 	l, err := load()
+-	now := map[string]fileSeen{}
+-	if err == nil {
+-		for _, s := range l.onSets() {
+-			if s.File == "" {
+-				continue
+-			}
+-			seen := fileSeen{size: -1}
+-			if st, err := os.Stat(s.File); err == nil {
+-				seen = fileSeen{st.ModTime(), st.Size()}
+-			}
+-			now[s.File] = seen
+-		}
+-	}
+ 	mu.Unlock()
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return syncLinked(l)
++}
++
++func syncLinked(l *Library) (*Result, error) {
++	now := map[string]fileSeen{}
++	for _, s := range l.onSets() {
++		if s.File == "" {
++			continue
++		}
++		seen := fileSeen{size: -1}
++		if st, err := os.Stat(s.File); err == nil {
++			seen = fileSeen{st.ModTime(), st.Size()}
++		}
++		now[s.File] = seen
++	}
+ 	linkSeen.Lock()
+ 	changed := false
+ 	for file, seen := range now {
+@@ -1495,6 +1497,27 @@ func SyncLinked() (*Result, error) {
+ 	return changeInstructions(func(*Library) error { return nil })
+ }
+ 
++func keepLinkedLibraries() {
++	mu.Lock()
++	l, err := load()
++	mu.Unlock()
++	if err != nil {
++		log.Println("library: linked instructions:", err)
++		log.Println("library: a WSL distro that started:", err)
++		return
++	}
++	if res, err := syncLinked(l); err != nil {
++		log.Println("library: linked instructions:", err)
++	} else if res != nil {
++		for _, p := range res.Problems {
++			log.Println("library: linked instructions:", p.Agent, p.What, p.Error)
++		}
++	}
++	keepWokenFrom(l)
++	keepSubagentFilesFrom(l)
++	keepProjectTreesFrom(l)
++}
++
+ // KeepLinked runs SyncLinked, Woken and a due PublishMemory every
+ // interval, until ctx ends:
+ // the app's backend, which ends once it has handed the gateway to the
+@@ -1505,21 +1528,9 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
+ 	t := time.NewTicker(interval)
+ 	defer t.Stop()
+ 	for ctx.Err() == nil {
+-		if res, err := SyncLinked(); err != nil {
+-			log.Println("library: linked instructions:", err)
+-		} else if res != nil {
+-			for _, p := range res.Problems {
+-				log.Println("library: linked instructions:", p.Agent, p.What, p.Error)
+-			}
+-		}
+-		// what was ticked for a stopped WSL distro's agents, once it runs
+-		keepWoken()
++		keepLinkedLibraries()
+ 		// Claude Desktop's remote servers, once it is on magpie's gateway
+ 		keepDesktopManaged()
+-		// an edit made in a subagent's own file (subagent_file.go)
+-		keepSubagentFiles()
+-		// a git worktree made or removed beside a project follows it
+-		keepProjectTrees()
+ 		// Claude Code's auto-compaction beside a bili plugin magpie
+ 		// installed before it kept it on
+ 		keepBiliCompact()
+diff --git a/internal/library/project_scope.go b/internal/library/project_scope.go
+index de24492e9..88dcdd802 100644
+--- a/internal/library/project_scope.go
++++ b/internal/library/project_scope.go
+@@ -633,7 +633,14 @@ func keepProjectTrees() {
+ 	mu.Lock()
+ 	l, err := load()
+ 	mu.Unlock()
+-	if err != nil || !l.treesChanged() {
++	if err != nil {
++		return
++	}
++	keepProjectTreesFrom(l)
++}
++
++func keepProjectTreesFrom(l *Library) {
++	if !l.treesChanged() {
+ 		return
+ 	}
+ 	if _, err := change(func(l *Library) error { l.bg = true; return nil }); err != nil {
+diff --git a/internal/library/subagent_file.go b/internal/library/subagent_file.go
+index 4440369b2..f1e22679d 100644
+--- a/internal/library/subagent_file.go
++++ b/internal/library/subagent_file.go
+@@ -284,20 +284,22 @@ var subagentFilesTried struct {
+ func keepSubagentFiles() {
+ 	mu.Lock()
+ 	l, err := load()
+-	edited := map[string]string{}
+-	if err == nil {
+-		for _, s := range l.Subagents {
+-			if f := s.file(); f != "" {
+-				if b, err := os.ReadFile(f); err == nil && subagentHash(b) != s.FileHash {
+-					edited[f] = subagentHash(b)
+-				}
+-			}
+-		}
+-	}
+ 	mu.Unlock()
+ 	if err != nil {
+ 		return
+ 	}
++	keepSubagentFilesFrom(l)
++}
++
++func keepSubagentFilesFrom(l *Library) {
++	edited := map[string]string{}
++	for _, s := range l.Subagents {
++		if f := s.file(); f != "" {
++			if b, err := os.ReadFile(f); err == nil && subagentHash(b) != s.FileHash {
++				edited[f] = subagentHash(b)
++			}
++		}
++	}
+ 	subagentFilesTried.Lock()
+ 	changed := false
+ 	for f, h := range edited {
+diff --git a/internal/library/wsl_asleep.go b/internal/library/wsl_asleep.go
+index b65dc5390..9440508dd 100644
+--- a/internal/library/wsl_asleep.go
++++ b/internal/library/wsl_asleep.go
+@@ -218,6 +218,10 @@ func Woken() (*Result, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return woken(l)
++}
++
++func woken(l *Library) (*Result, error) {
+ 	started := false
+ 	for _, d := range l.distrosNamed() {
+ 		up := agent.WSLRunning(d)
+@@ -236,8 +240,8 @@ func Woken() (*Result, error) {
+ }
+ 
+ // keepWoken is Woken for KeepLinked's loop, which logs what it couldn't do.
+-func keepWoken() {
+-	res, err := Woken()
++func keepWokenFrom(l *Library) {
++	res, err := woken(l)
+ 	if err != nil {
+ 		log.Println("library: a WSL distro that started:", err)
+ 		return
 diff --git a/internal/plugin/host.go b/internal/plugin/host.go
-index 7d155c0..ae74f1d 100644
+index 7d155c0c5..bff794c5e 100644
 --- a/internal/plugin/host.go
 +++ b/internal/plugin/host.go
-@@ -1377,7 +1377,15 @@ func staleStop() {
+@@ -1139,6 +1139,9 @@ func Running() bool {
+ // too, so one started before the gateway moved (hostAddr) is started
+ // again with the address the page's service needs.
+ func Warm(ctx context.Context) error {
++	if DisableHost.Load() {
++		return nil
++	}
+ 	if !Running() && !HasBun() {
+ 		return nil
+ 	}
+@@ -1377,7 +1380,15 @@ func staleStop() {
  	hostMu.Unlock()
  }
  
@@ -676,11 +1392,56 @@ index 7d155c0..ae74f1d 100644
  	bun, err := hostBun(ctx)
  	if err != nil {
  		return nil, err
+@@ -1626,7 +1637,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
+ // service's port: a plugin that waits for its port then holds the
+ // command up, and goes on trying it in the background, to take it from
+ // the app's host when that restarts (#5187).
+-func ServePages(on bool) { noPageServices.Store(!on) }
++func ServePages(on bool) { noPageServices.Store(!on || DisableHost.Load()) }
+ 
+ var noPageServices atomic.Bool
+ 
+diff --git a/internal/plugin/providers.go b/internal/plugin/providers.go
+index f80f060d1..bec57effb 100644
+--- a/internal/plugin/providers.go
++++ b/internal/plugin/providers.go
+@@ -903,7 +903,7 @@ func refreshProvidersInBackground(ctx context.Context, epoch uint64) {
+ 			provWaiting = false
+ 			provMu.Unlock()
+ 		}
+-		if ctx.Err() == nil && (Running() || HasBun()) {
++		if ctx.Err() == nil && !DisableHost.Load() && (Running() || HasBun()) {
+ 			refreshProvidersWithRetry(ctx, epoch)
+ 		}
+ 		provMu.Lock()
+@@ -1238,7 +1238,12 @@ var refreshing sync.WaitGroup
+ // running as it exited, its call to a browser-backed plugin's models still
+ // pending: that orphan opened the same Chrome profiles as the gateway's
+ // host, and Chrome refused them (#7146). It gives what was set before.
+-func ListInBackground(on bool) (was bool) { return !noBackgroundList.Swap(!on) }
++func ListInBackground(on bool) (was bool) {
++	if on && DisableHost.Load() {
++		return !noBackgroundList.Swap(true)
++	}
++	return !noBackgroundList.Swap(!on)
++}
+ 
+ var noBackgroundList atomic.Bool
+ 
+@@ -1417,7 +1422,7 @@ func Cached() []Provider {
+ 		// Whether one is already in flight is read and set under one lock,
+ 		// so two callers asking at once start one refresh, not two.
+ 		provMu.Lock()
+-		start := !provBusy && !provGood && !provTried && !provSettling && !noBackgroundList.Load()
++		start := !provBusy && !provGood && !provTried && !provSettling && !noBackgroundList.Load() && !DisableHost.Load()
+ 		var ctx context.Context
+ 		if start {
+ 			ctx, provCancel = context.WithCancel(context.Background())
 diff --git a/internal/provider/group.go b/internal/provider/group.go
-index 5bdee6e..16a751c 100644
+index 54920fdfc..dee14e4fe 100644
 --- a/internal/provider/group.go
 +++ b/internal/provider/group.go
-@@ -2437,6 +2437,9 @@ func Unticked(id string) (Provider, string, bool) {
+@@ -2441,6 +2441,9 @@ func Unticked(id string) (Provider, string, bool) {
  // levels (Group.Levels) offers those, and so does a group in it for its
  // models. Held while a request holds the catalog (heldFrom).
  func groupEntries(entries []Entry) []Entry {
@@ -691,10 +1452,10 @@ index 5bdee6e..16a751c 100644
  }
  
 diff --git a/internal/provider/models.go b/internal/provider/models.go
-index 6541471..4c82a0b 100644
+index 2e7fa0cda..60d499231 100644
 --- a/internal/provider/models.go
 +++ b/internal/provider/models.go
-@@ -814,6 +814,9 @@ var newSoonEvery = 15 * time.Second
+@@ -821,6 +821,9 @@ var newSoonEvery = 15 * time.Second
  // account's fallback list until the Providers page was opened). It does
  // nothing while one runs or within newSoonEvery of the last.
  func FetchNewSoon(timeout time.Duration) {
@@ -704,7 +1465,7 @@ index 6541471..4c82a0b 100644
  	now := time.Now().UnixNano()
  	if now-newSoonAt.Load() < int64(newSoonEvery) || !fetchingNew.CompareAndSwap(false, true) {
  		return
-@@ -833,6 +836,9 @@ func FetchNewSoon(timeout time.Duration) {
+@@ -840,6 +843,9 @@ func FetchNewSoon(timeout time.Duration) {
  // (#541: ten seconds and more of placeholders, an account at a time and
  // behind start-up's own run). FetchingNew says when it is done.
  func FetchNewBehind(timeout time.Duration) {
@@ -714,7 +1475,7 @@ index 6541471..4c82a0b 100644
  	if !fetchingNew.CompareAndSwap(false, true) {
  		return
  	}
-@@ -902,6 +908,9 @@ func FetchNew(timeout time.Duration) (missing bool) { return fetchNew(timeout, f
+@@ -909,6 +915,9 @@ func FetchNew(timeout time.Duration) (missing bool) { return fetchNew(timeout, f
  // fetchNew is FetchNew; patient for a page's background ask, which leaves
  // an account that keeps failing longer (newFetchWait).
  func fetchNew(timeout time.Duration, patient bool) (missing bool) {
@@ -724,7 +1485,7 @@ index 6541471..4c82a0b 100644
  	newRunning.Add(1)
  	defer newRunning.Add(-1)
  	newFetches.Lock()
-@@ -4988,6 +4997,9 @@ func listedNames() listedModelNames {
+@@ -5079,6 +5088,9 @@ func listedNames() listedModelNames {
  
  // providerEntries is the catalog without its groups.
  func providerEntries() []Entry {
@@ -735,10 +1496,10 @@ index 6541471..4c82a0b 100644
  }
  
 diff --git a/internal/provider/provider.go b/internal/provider/provider.go
-index 03263d6..9eceeb5 100644
+index acf8ed3fd..e95ffc0e8 100644
 --- a/internal/provider/provider.go
 +++ b/internal/provider/provider.go
-@@ -1458,6 +1458,9 @@ var AllBuiltAt atomic.Int64
+@@ -1477,6 +1477,9 @@ var AllBuiltAt atomic.Int64
  func allProviders() []Provider {
  	AllBuilt.Add(1)
  	AllBuiltAt.Store(time.Now().UnixNano())

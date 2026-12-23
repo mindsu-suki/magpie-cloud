@@ -110,10 +110,17 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go test -tags nogui ./internal/cloudmode
-          go test -tags nogui ./internal/provider -run TestCloudSyncAndCatalogInjection
+          go test -tags nogui ./internal/plugin -run TestCloudDisablesPluginHostFromInit
+          go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
+          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray'
           go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
-          go test -tags nogui ./internal/library -run TestSyncCloudLibraryMergesAndRespectsETag
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply'
+          go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
+
+      - name: Split core and plugin i18n assets by language
+        if: steps.need.outputs.build == 'true'
+        run: |
+          node self/scripts/split-i18n.mjs src/internal/gui/assets --verify
 
       - name: Pack assets and cross-compile Windows exe
         if: steps.need.outputs.build == 'true'
@@ -150,44 +157,72 @@ jobs:
           VERSION: 1.0.${{ github.run_number }}
         run: |
           set -euo pipefail
-          PREV_TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>/dev/null || true)"
-          if [ -z "$PREV_TAG" ]; then
+          PREV_LATEST="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>/dev/null || true)"
+          PREV_RECENT="$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)"
+          TAGS=()
+          for t in "$PREV_LATEST" "$PREV_RECENT"; do
+            [ -z "$t" ] && continue
+            DUP=0
+            for seen in "${TAGS[@]:-}"; do
+              [ "$seen" = "$t" ] && DUP=1
+            done
+            [ "$DUP" -eq 0 ] && TAGS+=("$t")
+          done
+          if [ "${#TAGS[@]}" -eq 0 ]; then
             echo "No previous release found; skipping delta generation."
             exit 0
           fi
           if ! command -v zstd >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq zstd
           fi
-          PREV_VER="${PREV_TAG#v}"
-          mkdir -p prev
-          if ! gh release download "$PREV_TAG" --repo "${{ github.repository }}" -p "magpie-cloud-windows-amd64.exe" -D prev; then
-            echo "::warning::Could not download previous release ${PREV_TAG}; skipping delta generation."
-            exit 0
-          fi
           ASSET="magpie-cloud-windows-amd64.exe"
-          PATCH="${ASSET}.from-${PREV_VER}.zst"
-          OLD_FILE="prev/${ASSET}"
           NEW_FILE="dist/${ASSET}"
-          WIN="$(python3 -c "import os; n=max(os.path.getsize('${OLD_FILE}'), os.path.getsize('${NEW_FILE}')); print(max(27, n.bit_length()))")"
-          echo "Generating delta ${PREV_VER} -> ${VERSION} (window=${WIN})"
-          zstd -q -f -19 --long="${WIN}" -T1 --patch-from="${OLD_FILE}" "${NEW_FILE}" -o "dist/${PATCH}"
-          # Round-trip verify before listing in DELTAS.json
-          zstd -d -q -f --long="${WIN}" --patch-from="${OLD_FILE}" "dist/${PATCH}" -o prev/verify.exe
-          BASE_SUM="$(sha256sum "${OLD_FILE}" | awk '{print $1}')"
           TARGET_SUM="$(sha256sum "${NEW_FILE}" | awk '{print $1}')"
-          VERIFY_SUM="$(sha256sum prev/verify.exe | awk '{print $1}')"
-          if [ "$VERIFY_SUM" != "$TARGET_SUM" ]; then
-            echo "::warning::Delta round-trip checksum mismatch; skipping delta patch."
-            rm -f "dist/${PATCH}"
-            exit 0
-          fi
-          PATCH_SIZE="$(stat -c%s "dist/${PATCH}")"
-          python3 -c "
+          : > prev_patches.jsonl
+          SEEN_SUMS=""
+          for PREV_TAG in "${TAGS[@]}"; do
+            PREV_VER="${PREV_TAG#v}"
+            DIR="prev-${PREV_VER}"
+            rm -rf "$DIR" && mkdir -p "$DIR"
+            if ! gh release download "$PREV_TAG" --repo "${{ github.repository }}" -p "$ASSET" -D "$DIR"; then
+              echo "::warning::Could not download previous release ${PREV_TAG}; skipping its delta."
+              continue
+            fi
+            OLD_FILE="${DIR}/${ASSET}"
+            BASE_SUM="$(sha256sum "${OLD_FILE}" | awk '{print $1}')"
+            if [[ "$SEEN_SUMS" == *"${BASE_SUM}"* ]]; then
+              echo "Skipping duplicate base checksum for ${PREV_TAG}."
+              continue
+            fi
+            SEEN_SUMS="${SEEN_SUMS} ${BASE_SUM}"
+            PATCH="${ASSET}.from-${PREV_VER}.zst"
+            WIN="$(python3 -c "import os; n=max(os.path.getsize('${OLD_FILE}'), os.path.getsize('${NEW_FILE}')); print(max(27, n.bit_length()))")"
+            echo "Generating delta ${PREV_VER} -> ${VERSION} (window=${WIN})"
+            zstd -q -f -19 --long="${WIN}" -T1 --patch-from="${OLD_FILE}" "${NEW_FILE}" -o "dist/${PATCH}"
+            zstd -d -q -f --long="${WIN}" --patch-from="${OLD_FILE}" "dist/${PATCH}" -o "${DIR}/verify.exe"
+            VERIFY_SUM="$(sha256sum "${DIR}/verify.exe" | awk '{print $1}')"
+            if [ "$VERIFY_SUM" != "$TARGET_SUM" ]; then
+              echo "::warning::Delta round-trip checksum mismatch for ${PREV_TAG}; skipping."
+              rm -f "dist/${PATCH}"
+              continue
+            fi
+            PATCH_SIZE="$(stat -c%s "dist/${PATCH}")"
+            python3 -c "
           import json
-          m = {'version': '${VERSION}', 'patches': [{'asset': '${ASSET}', 'from': '${PREV_VER}', 'file': '${PATCH}', 'base': '${BASE_SUM}', 'target': '${TARGET_SUM}', 'size': ${PATCH_SIZE}}]}
+          print(json.dumps({'asset': '${ASSET}', 'from': '${PREV_VER}', 'file': '${PATCH}', 'base': '${BASE_SUM}', 'target': '${TARGET_SUM}', 'size': ${PATCH_SIZE}}))
+          " >> prev_patches.jsonl
+          done
+          if [ -s prev_patches.jsonl ]; then
+            python3 -c "
+          import json
+          patches = [json.loads(line) for line in open('prev_patches.jsonl') if line.strip()]
+          m = {'version': '${VERSION}', 'patches': patches}
           open('dist/DELTAS.json', 'w').write(json.dumps(m, indent=2) + '\n')
           "
-          ls -lh "dist/${PATCH}" dist/DELTAS.json
+            ls -lh dist/*.zst dist/DELTAS.json
+          else
+            echo "No delta patches generated."
+          fi
 
       - name: Publish GitHub Release
         if: steps.need.outputs.build == 'true'
@@ -207,6 +242,15 @@ jobs:
           - Asset: \`magpie-cloud-windows-amd64.exe\` (verified via \`SHA256SUMS\`)
 
           Update directly inside Magpie: **Settings → About → Version → Check**.
+
+          ### Changes in this release (merged from \`perf-client\`)
+          - **Plugin host disabled from process startup** (\`internal/plugin/cloud.go\`): disables \`magpie-bun.exe\`, background plugin listing, and page services in \`init()\` (before \`cli/main.go\` runs), eliminating the ~58–107 MB Bun child process and its 5s Trae polling in both launcher and main processes.
+          - **Conservative WebView2 & Go memory trimming (keeps frosted-glass \`backdrop-filter\` & GPU)**: disables non-visual Chromium features/switches (\`MediaRouter\`, \`OptimizationHints\`, \`TranslateUI\`, \`AutofillServerCommunication\`, \`BackForwardCache\`, \`InterestFeedContentSuggestions\`, \`--disable-background-networking\`, \`--disable-component-update\`, \`--disable-gpu-memory-buffer-video-frames\`) while respecting user flags; skips pre-warming the hidden tray panel WebView2; extends \`lowWhileHidden\` to drop WebView2 to low memory target on minimize and 15s debounced blur; skips eager local gateway usage-ledger warm-up in \`warmSteps()\`; runs throttled \`debug.FreeOSMemory()\` when hiding the main window.
+          - **Bug fixes**:
+            - Fixes \`cloudRoutingGroup.Off\` from \`bool\` to \`[]string\` (matching \`provider.Group.Off\`) and logs/preserves last-good payloads on admin JSON parse errors.
+            - Skips \`CloudBorrowID\` (\`"cloud"\`) in \`library.UseRemoteLibraries\` to eliminate the recurring \`no provider "cloud"\` error loop.
+          - **Build-time per-language i18n splitting** (\`scripts/split-i18n.mjs\`): splits core \`i18n.js\` (~4.2 MB) and all 6 built-in plugin \`i18n.js\` files (~2.3 MB) into \`i18n.<lang>.js\` + tiny loaders so each WebView2 window parses and keeps only the active language.
+          - **Cloud config, sync, proxy, updater & UI polling optimizations**: lock-free \`atomic.Pointer\` \`cloudmode.Load()\` cache + pooled HTTP/2 transport, parallel \`FetchCloud\`/\`ProbeCloud\` + \`ETag\`/SHA-256 short-circuit, singleflight \`webCookies\` & parallel cached \`GET /api/library\`, 60s icon cache + \`ETag\`/\`304\`, bounded 16 MB proxy cache, \`json.RawMessage\` \`rewriteCloudGatewayJSON\`, parallel updater metadata fetch + 256 KB buffered I/O, lazy registry follow, event-driven \`bark_daily\`, single-read \`KeepLinked\`, and \`stampOf\` poll diffing.
           EOF
           ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
           if [ -f dist/DELTAS.json ]; then

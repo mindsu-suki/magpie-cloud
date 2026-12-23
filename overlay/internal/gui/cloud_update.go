@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/cloudmode"
 	"github.com/yetone/magpie/internal/ghtoken"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/update"
@@ -30,6 +32,7 @@ const (
 	CloudReleaseRepo  = "mindsu-suki/magpie-cloud"
 	cloudReleaseAsset = "magpie-cloud-windows-amd64.exe"
 	cloudSumsAsset    = "SHA256SUMS"
+	cloudIOBufSize    = 256 * 1024
 )
 
 var (
@@ -170,7 +173,7 @@ func (u *cloudUpdater) runCheck() {
 		u.setErr(err.Error(), false)
 		return
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := cloudmode.HTTPClient(20 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		u.setErr(err.Error(), false)
@@ -248,6 +251,22 @@ func (u *cloudUpdater) setErr(msg string, retry bool) {
 	u.mu.Unlock()
 }
 
+func fetchBytesWithTimeout(client *http.Client, rawURL string, limit int64, timeout time.Duration) ([]byte, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := cloudGHRequest(ctx, http.MethodGet, rawURL, "")
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	return body, resp.StatusCode, err
+}
+
 func (u *cloudUpdater) download() {
 	u.mu.Lock()
 	if u.state == "downloading" || u.assetURL == "" || u.sumsURL == "" {
@@ -271,27 +290,34 @@ func (u *cloudUpdater) download() {
 			return
 		}
 		tmpPath := filepath.Join(filepath.Dir(exe), "magpie.update.exe")
-		client := &http.Client{Timeout: 0}
+		client := &http.Client{Timeout: 0, Transport: cloudmode.Transport()}
 
-		// 1. Fetch SHA256SUMS.
-		ctxSums, cancelSums := context.WithTimeout(context.Background(), 30*time.Second)
-		sumsReq, err := cloudGHRequest(ctxSums, http.MethodGet, sumsURL, "")
-		if err != nil {
-			cancelSums()
-			u.setErr(err.Error(), true)
-			return
+		// 1. Fetch SHA256SUMS and DELTAS.json in parallel.
+		var (
+			sumsBody   []byte
+			sumsCode   int
+			sumsErr    error
+			deltasBody []byte
+			deltasCode int
+			deltasErr  error
+			wg         sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sumsBody, sumsCode, sumsErr = fetchBytesWithTimeout(client, sumsURL, 64<<10, 30*time.Second)
+		}()
+		if deltasURL != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				deltasBody, deltasCode, deltasErr = fetchBytesWithTimeout(client, deltasURL, 1<<20, 30*time.Second)
+			}()
 		}
-		sumsResp, err := client.Do(sumsReq)
-		if err != nil {
-			cancelSums()
-			u.setErr(err.Error(), true)
-			return
-		}
-		sumsBody, err := io.ReadAll(io.LimitReader(sumsResp.Body, 64<<10))
-		sumsResp.Body.Close()
-		cancelSums()
-		if err != nil || sumsResp.StatusCode != http.StatusOK {
-			u.setErr(fmt.Sprintf("SHA256SUMS download failed (%d): %v", sumsResp.StatusCode, err), true)
+		wg.Wait()
+
+		if sumsErr != nil || sumsCode != http.StatusOK {
+			u.setErr(fmt.Sprintf("SHA256SUMS download failed (%d): %v", sumsCode, sumsErr), true)
 			return
 		}
 		sumsText := string(sumsBody)
@@ -301,25 +327,30 @@ func (u *cloudUpdater) download() {
 			return
 		}
 
-		// 2. Try delta patch first (typically ~3-6 MB instead of ~118 MB);
+		// 2. Try delta patch first (typically ~3-9 MB instead of ~118 MB);
 		// fall back seamlessly to the full binary on any mismatch or error.
 		if deltasURL != "" {
-			if err := u.tryDelta(client, exe, tmpPath, deltasURL, assetMap, sumsText, wantSum); err == nil {
+			var err error
+			if deltasErr != nil || deltasCode != http.StatusOK {
+				err = fmt.Errorf("DELTAS.json fetch failed (%d): %v", deltasCode, deltasErr)
+			} else {
+				err = u.tryDeltaManifest(client, exe, tmpPath, deltasBody, assetMap, sumsText, wantSum)
+			}
+			if err == nil {
 				u.mu.Lock()
 				u.staged = tmpPath
 				u.state = "ready"
 				u.errMsg = ""
 				u.mu.Unlock()
 				return
-			} else {
-				log.Printf("cloud update: delta skipped (%v); falling back to full download", err)
-				_ = os.Remove(tmpPath)
-				u.done.Store(0)
-				u.total.Store(expectedSize)
 			}
+			log.Printf("cloud update: delta skipped (%v); falling back to full download", err)
+			_ = os.Remove(tmpPath)
+			u.done.Store(0)
+			u.total.Store(expectedSize)
 		}
 
-		// 3. Download full binary with lock-free progress and verify SHA-256.
+		// 3. Download full binary with buffered writes, lock-free progress, and SHA-256 verification.
 		binReq, err := cloudGHRequest(context.Background(), http.MethodGet, assetURL, "")
 		if err != nil {
 			u.setErr(err.Error(), true)
@@ -344,9 +375,10 @@ func (u *cloudUpdater) download() {
 			u.setErr(err.Error(), true)
 			return
 		}
+		bw := bufio.NewWriterSize(f, cloudIOBufSize)
 		h := sha256.New()
-		mw := io.MultiWriter(f, h)
-		buf := make([]byte, 256*1024)
+		mw := io.MultiWriter(bw, h)
+		buf := make([]byte, cloudIOBufSize)
 		var written int64
 		for {
 			n, rerr := binResp.Body.Read(buf)
@@ -370,6 +402,12 @@ func (u *cloudUpdater) download() {
 				return
 			}
 		}
+		if err := bw.Flush(); err != nil {
+			f.Close()
+			_ = os.Remove(tmpPath)
+			u.setErr(err.Error(), true)
+			return
+		}
 		if err := f.Close(); err != nil {
 			_ = os.Remove(tmpPath)
 			u.setErr(err.Error(), true)
@@ -391,26 +429,17 @@ func (u *cloudUpdater) download() {
 }
 
 func (u *cloudUpdater) tryDelta(client *http.Client, exe, tmpPath, deltasURL string, assetMap map[string]string, sumsText, wantTargetSum string) error {
+	mb, code, err := fetchBytesWithTimeout(client, deltasURL, 1<<20, 30*time.Second)
+	if err != nil || code != http.StatusOK {
+		return fmt.Errorf("DELTAS.json fetch failed (%d): %v", code, err)
+	}
+	return u.tryDeltaManifest(client, exe, tmpPath, mb, assetMap, sumsText, wantTargetSum)
+}
+
+func (u *cloudUpdater) tryDeltaManifest(client *http.Client, exe, tmpPath string, mb []byte, assetMap map[string]string, sumsText, wantTargetSum string) error {
 	wantManifestSum := parseChecksumFor(sumsText, delta.ManifestName)
 	if wantManifestSum == "" {
 		return errors.New("DELTAS.json not listed in SHA256SUMS")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	req, err := cloudGHRequest(ctx, http.MethodGet, deltasURL, "")
-	if err != nil {
-		cancel()
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		cancel()
-		return err
-	}
-	mb, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-	cancel()
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("DELTAS.json fetch failed (%d): %v", resp.StatusCode, err)
 	}
 	msum := sha256.Sum256(mb)
 	if !strings.EqualFold(hex.EncodeToString(msum[:]), wantManifestSum) {
@@ -468,9 +497,10 @@ func (u *cloudUpdater) tryDelta(client *http.Client, exe, tmpPath, deltasURL str
 		patchFile.Close()
 		_ = os.Remove(patchPath)
 	}()
+	pbw := bufio.NewWriterSize(patchFile, cloudIOBufSize)
 	ph := sha256.New()
-	mw := io.MultiWriter(patchFile, ph)
-	buf := make([]byte, 128*1024)
+	mw := io.MultiWriter(pbw, ph)
+	buf := make([]byte, cloudIOBufSize)
 	var written int64
 	for {
 		n, rerr := presp.Body.Read(buf)
@@ -488,6 +518,9 @@ func (u *cloudUpdater) tryDelta(client *http.Client, exe, tmpPath, deltasURL str
 			return rerr
 		}
 	}
+	if err := pbw.Flush(); err != nil {
+		return err
+	}
 	if !strings.EqualFold(hex.EncodeToString(ph.Sum(nil)), wantPatchSum) {
 		return errors.New("patch SHA-256 verification failed")
 	}
@@ -499,10 +532,15 @@ func (u *cloudUpdater) tryDelta(client *http.Client, exe, tmpPath, deltasURL str
 	if err != nil {
 		return err
 	}
+	obw := bufio.NewWriterSize(out, cloudIOBufSize)
 	oh := sha256.New()
-	if err := delta.Apply(baseBytes, patchFile, io.MultiWriter(out, oh)); err != nil {
+	if err := delta.Apply(baseBytes, bufio.NewReaderSize(patchFile, cloudIOBufSize), io.MultiWriter(obw, oh)); err != nil {
 		out.Close()
 		return fmt.Errorf("delta apply: %w", err)
+	}
+	if err := obw.Flush(); err != nil {
+		out.Close()
+		return err
 	}
 	if err := out.Close(); err != nil {
 		return err

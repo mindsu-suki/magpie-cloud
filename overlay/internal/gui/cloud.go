@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
@@ -27,11 +29,31 @@ import (
 // remote Magpie server.
 const CloudOnly = true
 
+const (
+	cloudCacheMaxEntries = 96
+	cloudCacheMaxBytes   = 16 << 20
+	cloudStaleKeep       = 5 * time.Minute
+	cloudLibraryTTL      = 5 * time.Second
+	cloudIconTTL         = 60 * time.Second
+)
+
+var cloudCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 type cloudCacheEntry struct {
-	status      int
-	contentType string
-	body        []byte
-	expires     time.Time
+	status       int
+	contentType  string
+	etag         string
+	lastModified string
+	cacheControl string
+	body         []byte
+	expires      time.Time
+	staleUntil   time.Time
+	seq          uint64
 }
 
 type cloudFlight struct {
@@ -40,11 +62,20 @@ type cloudFlight struct {
 	err error
 }
 
+type cloudCookieFlight struct {
+	wg      sync.WaitGroup
+	cookies []*http.Cookie
+	err     error
+}
+
 type cloudProxyState struct {
 	mu           sync.Mutex
 	cache        map[string]cloudCacheEntry
+	cacheBytes   int64
 	cacheGen     uint64
+	cacheSeq     uint64
 	flights      map[string]*cloudFlight
+	cookieFlight map[string]*cloudCookieFlight
 	webURL       string
 	webKey       string
 	webBasicUser string
@@ -53,13 +84,27 @@ type cloudProxyState struct {
 }
 
 var cloudState = &cloudProxyState{
-	cache:   make(map[string]cloudCacheEntry),
-	flights: make(map[string]*cloudFlight),
+	cache:        make(map[string]cloudCacheEntry),
+	flights:      make(map[string]*cloudFlight),
+	cookieFlight: make(map[string]*cloudCookieFlight),
 }
 
 func (s *cloudProxyState) clearCache() {
 	s.mu.Lock()
 	s.cache = make(map[string]cloudCacheEntry)
+	s.cacheBytes = 0
+	s.cacheGen++
+	s.mu.Unlock()
+}
+
+func (s *cloudProxyState) clearPrefix(prefix string) {
+	s.mu.Lock()
+	for k, v := range s.cache {
+		if strings.HasPrefix(k, prefix) {
+			s.cacheBytes -= int64(len(v.body))
+			delete(s.cache, k)
+		}
+	}
 	s.cacheGen++
 	s.mu.Unlock()
 }
@@ -98,32 +143,102 @@ func (s *cloudProxyState) resetWebSession() {
 	s.mu.Unlock()
 }
 
-func (s *cloudProxyState) getCached(key string) (cloudCacheEntry, bool) {
+func (s *cloudProxyState) lookupCached(key string) (fresh cloudCacheEntry, hit bool, stale cloudCacheEntry, hasStale bool) {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.cache[key]
-	if !ok || time.Now().After(e.expires) {
-		delete(s.cache, key)
-		return cloudCacheEntry{}, false
+	if !ok {
+		return cloudCacheEntry{}, false, cloudCacheEntry{}, false
 	}
-	return e, true
+	if !now.After(e.expires) {
+		return e, true, cloudCacheEntry{}, false
+	}
+	if e.etag != "" && !now.After(e.staleUntil) {
+		return cloudCacheEntry{}, false, e, true
+	}
+	s.cacheBytes -= int64(len(e.body))
+	delete(s.cache, key)
+	return cloudCacheEntry{}, false, cloudCacheEntry{}, false
+}
+
+func (s *cloudProxyState) getCached(key string) (cloudCacheEntry, bool) {
+	e, hit, _, _ := s.lookupCached(key)
+	return e, hit
 }
 
 func (s *cloudProxyState) putCachedIfGen(key string, gen uint64, e cloudCacheEntry) {
+	if int64(len(e.body)) > cloudCacheMaxBytes/2 {
+		return
+	}
+	now := time.Now()
+	if e.staleUntil.IsZero() && e.etag != "" {
+		e.staleUntil = now.Add(cloudStaleKeep)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cacheGen != gen {
 		return
 	}
-	if len(s.cache) > 64 {
-		now := time.Now()
+	s.cacheSeq++
+	e.seq = s.cacheSeq
+	if prev, ok := s.cache[key]; ok {
+		s.cacheBytes -= int64(len(prev.body))
+	}
+	s.cache[key] = e
+	s.cacheBytes += int64(len(e.body))
+
+	if len(s.cache) > cloudCacheMaxEntries || s.cacheBytes > cloudCacheMaxBytes {
+		// Pass 1: drop entries past both fresh and stale lifetimes.
 		for k, v := range s.cache {
-			if now.After(v.expires) {
+			if k == key {
+				continue
+			}
+			expired := now.After(v.expires) && (v.etag == "" || now.After(v.staleUntil))
+			if expired {
+				s.cacheBytes -= int64(len(v.body))
 				delete(s.cache, k)
 			}
 		}
+		// Pass 2: evict oldest entries until both count and byte budgets hold.
+		for len(s.cache) > cloudCacheMaxEntries || s.cacheBytes > cloudCacheMaxBytes {
+			var oldestKey string
+			var oldestSeq uint64 = ^uint64(0)
+			for k, v := range s.cache {
+				if k == key {
+					continue
+				}
+				if v.seq < oldestSeq {
+					oldestSeq = v.seq
+					oldestKey = k
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			s.cacheBytes -= int64(len(s.cache[oldestKey].body))
+			delete(s.cache, oldestKey)
+		}
 	}
+}
+
+func (s *cloudProxyState) refreshCachedIfGen(key string, gen uint64, ttl time.Duration) (cloudCacheEntry, bool) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cacheGen != gen {
+		return cloudCacheEntry{}, false
+	}
+	e, ok := s.cache[key]
+	if !ok {
+		return cloudCacheEntry{}, false
+	}
+	s.cacheSeq++
+	e.seq = s.cacheSeq
+	e.expires = now.Add(ttl)
+	e.staleUntil = now.Add(cloudStaleKeep)
 	s.cache[key] = e
+	return e, true
 }
 
 // cloudStatusJSON is returned by GET /api/cloud and POST mutations. Secrets
@@ -260,19 +375,33 @@ func cloudRoutes(mux *http.ServeMux) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		counts, err := provider.ProbeCloud(ctx, norm, adminKey, agentKey, webKey)
-		if err != nil {
-			fail(rw, err)
-			return
-		}
-		webOK := false
-		webErr := ""
+		var (
+			counts provider.CloudCounts
+			pErr   error
+			webOK  bool
+			webErr string
+			wg     sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			counts, pErr = provider.ProbeCloud(ctx, norm, adminKey, agentKey, webKey)
+		}()
 		if webKey != "" {
-			if err := probeWebKey(ctx, effectiveWebURL, webBasicUser, webBasicPass, webKey); err != nil {
-				webErr = err.Error()
-			} else {
-				webOK = true
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := probeWebKey(ctx, effectiveWebURL, webBasicUser, webBasicPass, webKey); err != nil {
+					webErr = err.Error()
+				} else {
+					webOK = true
+				}
+			}()
+		}
+		wg.Wait()
+		if pErr != nil {
+			fail(rw, pErr)
+			return
 		}
 		writeJSON(rw, map[string]any{
 			"ok":     true,
@@ -356,7 +485,8 @@ func cloudRoutes(mux *http.ServeMux) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
-		if _, err := provider.ProbeCloud(ctx, cfg.URL, cfg.AdminKey, cfg.AgentKey, cfg.WebKey); err != nil {
+		fetched, err := provider.FetchCloud(ctx, cfg.URL, cfg.AdminKey, cfg.AgentKey)
+		if err != nil {
 			fail(rw, err)
 			return
 		}
@@ -366,11 +496,11 @@ func cloudRoutes(mux *http.ServeMux) {
 		}
 		cloudState.clearCache()
 		cloudState.resetWebSession()
-		if _, err := provider.SyncCloudNow(ctx); err != nil {
-			log.Printf("cloud: sync after save: %v", err)
-		}
-		if _, err := library.SyncCloudLibrary(ctx); err != nil && cfg.WebKey == "" {
-			log.Printf("cloud: library sync after save: %v", err)
+		fetched.Apply()
+		if cfg.WebKey == "" {
+			if _, err := library.SyncCloudLibrary(ctx); err != nil {
+				log.Printf("cloud: library sync after save: %v", err)
+			}
 		}
 		// Keep local agent catalogs updated to the newly configured cloud URL/key.
 		go agent.SyncCatalog()
@@ -436,6 +566,40 @@ func writeProxy404(rw http.ResponseWriter) {
 	})
 }
 
+func writeCachedEntry(rw http.ResponseWriter, r *http.Request, e cloudCacheEntry) {
+	if e.etag != "" {
+		rw.Header().Set("ETag", e.etag)
+	}
+	if e.lastModified != "" {
+		rw.Header().Set("Last-Modified", e.lastModified)
+	}
+	if e.cacheControl != "" {
+		rw.Header().Set("Cache-Control", e.cacheControl)
+	}
+	if e.status == http.StatusOK && e.etag != "" && etagMatches(r.Header.Get("If-None-Match"), e.etag) {
+		rw.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if e.contentType != "" {
+		rw.Header().Set("Content-Type", e.contentType)
+	}
+	rw.WriteHeader(e.status)
+	_, _ = rw.Write(e.body)
+}
+
+func etagMatches(clientHeader, serverETag string) bool {
+	if clientHeader == "" || serverETag == "" {
+		return false
+	}
+	for _, part := range strings.Split(clientHeader, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" || p == serverETag {
+			return true
+		}
+	}
+	return false
+}
+
 func probeWebKey(ctx context.Context, baseURL, basicUser, basicPass, webKey string) error {
 	cookies, err := exchangeWebCookie(ctx, baseURL, basicUser, basicPass, webKey)
 	if err != nil {
@@ -491,6 +655,7 @@ func exchangeWebCookie(ctx context.Context, baseURL, basicUser, basicPass, webKe
 	if err != nil {
 		return nil, err
 	}
+	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 	resp.Body.Close()
 	var kept []*http.Cookie
 	for _, c := range resp.Cookies() {
@@ -511,21 +676,43 @@ func exchangeWebCookie(ctx context.Context, baseURL, basicUser, basicPass, webKe
 }
 
 func (s *cloudProxyState) webCookies(ctx context.Context, baseURL, basicUser, basicPass, webKey string, refresh bool) ([]*http.Cookie, error) {
+	sessionKey := baseURL + "\x00" + basicUser + "\x00" + basicPass + "\x00" + webKey
 	s.mu.Lock()
 	if !refresh && s.webURL == baseURL && s.webBasicUser == basicUser && s.webBasicPass == basicPass && s.webKey == webKey && len(s.cookies) > 0 {
 		cs := append([]*http.Cookie(nil), s.cookies...)
 		s.mu.Unlock()
 		return cs, nil
 	}
+	if f, ok := s.cookieFlight[sessionKey]; ok {
+		s.mu.Unlock()
+		f.wg.Wait()
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]*http.Cookie(nil), f.cookies...), nil
+	}
+	f := &cloudCookieFlight{}
+	f.wg.Add(1)
+	s.cookieFlight[sessionKey] = f
 	s.mu.Unlock()
-	cs, err := exchangeWebCookie(ctx, baseURL, basicUser, basicPass, webKey)
+
+	// Detached timeout so one cancelled caller cannot abort other coalesced callers.
+	exCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	cs, err := exchangeWebCookie(exCtx, baseURL, basicUser, basicPass, webKey)
+	cancel()
+
+	f.cookies, f.err = cs, err
+	s.mu.Lock()
+	if err == nil {
+		s.webURL, s.webBasicUser, s.webBasicPass, s.webKey, s.cookies = baseURL, basicUser, basicPass, webKey, cs
+	}
+	delete(s.cookieFlight, sessionKey)
+	s.mu.Unlock()
+	f.wg.Done()
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	s.webURL, s.webBasicUser, s.webBasicPass, s.webKey, s.cookies = baseURL, basicUser, basicPass, webKey, cs
-	s.mu.Unlock()
-	return cs, nil
+	return append([]*http.Cookie(nil), cs...), nil
 }
 
 type cloudRoute struct {
@@ -602,9 +789,13 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 		return cloudRoute{}, false
 	case path == "/api/library" && method == http.MethodGet:
 		// Merge cloud Instructions, MCP, and Skills onto local Library view.
-		return cloudRoute{webOnly: true, mergeLibrary: true}, true
+		return cloudRoute{webOnly: true, mergeLibrary: true, cacheTTL: cloudLibraryTTL}, true
 	case isCloudLibrarySubroute(path):
-		return cloudRoute{webOnly: true, mergeLibrary: true}, true
+		ttl := time.Duration(0)
+		if method == http.MethodGet && (path == "/api/library/mcp-icon" || strings.HasPrefix(path, "/api/library/mcp-icon/")) {
+			ttl = cloudIconTTL
+		}
+		return cloudRoute{webOnly: true, mergeLibrary: true, cacheTTL: ttl}, true
 	case strings.HasPrefix(path, "/api/library/"):
 		// All remaining Library items (hooks, env, subagents, commands, rules,
 		// plugins, projects, rtk, ctxmode, bili, omp, pi, etc.) stay local.
@@ -687,7 +878,7 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 
 	// Uploaded custom icons: use WebKey if available, else 404 so UI falls back gracefully.
 	case method == http.MethodGet && strings.HasPrefix(path, "/api/icons/"):
-		return cloudRoute{webOnly: true, icon404: true}, true
+		return cloudRoute{webOnly: true, icon404: true, cacheTTL: cloudIconTTL}, true
 
 	// Features that only exist on cloud magpie web (require MAGPIE_WEB_KEY).
 	case strings.HasPrefix(path, "/api/gateway/"):
@@ -710,6 +901,22 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	return cloudRoute{}, false
 }
 
+var cloudLastFree atomic.Int64
+
+// cloudReleaseMemorySoon returns freed Go heap pages to the OS when the main
+// window hides in cloud-only mode, throttled to at most once every 30s.
+func cloudReleaseMemorySoon() {
+	now := time.Now().UnixNano()
+	prev := cloudLastFree.Load()
+	if prev > 0 && now-prev < int64(30*time.Second) {
+		return
+	}
+	if !cloudLastFree.CompareAndSwap(prev, now) {
+		return
+	}
+	go debug.FreeOSMemory()
+}
+
 // cloudProxy intercepts cloud-managed /api/* routes before they touch local
 // handlers. In this cloud-only build, unconfigured instances return a clear
 // JSON error rather than falling back to local data.
@@ -726,6 +933,9 @@ func cloudProxy(next http.Handler) http.Handler {
 		rt, ok := matchCloudRoute(r.Method, r.URL.Path)
 		if !ok {
 			next.ServeHTTP(rw, r)
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/library/") {
+				cloudState.clearPrefix("LIB GET /api/library")
+			}
 			return
 		}
 		cfg := cloudmode.Load()
@@ -768,7 +978,11 @@ func cloudProxy(next http.Handler) http.Handler {
 				return
 			}
 			if rt.mergeLibrary {
-				proxyMergedLibrary(rw, r, next, client, cfg)
+				proxyMergedLibrary(rw, r, next, client, cfg, rt)
+				return
+			}
+			if r.Method == http.MethodGet && rt.cacheTTL > 0 {
+				proxyCachedCloudWeb(rw, r, client, cfg, rt)
 				return
 			}
 			proxyToCloudWeb(rw, r, client, cfg)
@@ -778,66 +992,82 @@ func cloudProxy(next http.Handler) http.Handler {
 		cacheKey := r.Method + " " + rt.target + "?" + r.URL.RawQuery
 		if r.Method == http.MethodGet && rt.cacheTTL > 0 {
 			if e, hit := cloudState.getCached(cacheKey); hit {
-				if e.contentType != "" {
-					rw.Header().Set("Content-Type", e.contentType)
-				}
-				rw.WriteHeader(e.status)
-				_, _ = rw.Write(e.body)
+				writeCachedEntry(rw, r, e)
 				return
 			}
 			// Coalesce concurrent cache misses so opening Usage/Quotas/Providers
 			// does not fan out duplicate 300KB-1MB requests to the cloud server.
 			e, ferr := cloudState.doCoalesced(cacheKey, func() (cloudCacheEntry, error) {
-				if hit, ok := cloudState.getCached(cacheKey); ok {
+				if hit, ok, stale, hasStale := cloudState.lookupCached(cacheKey); ok {
 					return hit, nil
-				}
-				startGen := cloudState.gen()
-				targetURL := cfg.URL + rt.target
-				if r.URL.RawQuery != "" {
-					targetURL += "?" + r.URL.RawQuery
-				}
-				// Use a detached timeout so one cancelled caller doesn't abort
-				// other coalesced callers waiting on the same response.
-				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-				defer cancel()
-				outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-				if err != nil {
-					return cloudCacheEntry{}, err
-				}
-				outReq.Header.Set("Authorization", "Bearer "+cfg.EffectiveAdminKey())
-				outReq.Header.Set("Accept", "application/json")
-				resp, err := client.Do(outReq)
-				if err != nil {
-					cloudmode.SetHealth(false, err.Error())
-					return cloudCacheEntry{status: http.StatusBadGateway, contentType: "application/json"}, err
-				}
-				defer resp.Body.Close()
-				body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-				if err != nil {
-					return cloudCacheEntry{}, err
-				}
-				ct := resp.Header.Get("Content-Type")
-				if ct == "" {
-					ct = "application/json"
-				}
-				if resp.StatusCode == http.StatusOK {
-					cloudmode.SetHealth(true, "")
-					if rt.unwrapData {
-						body = unwrapJSONData(body)
+				} else {
+					startGen := cloudState.gen()
+					targetURL := cfg.URL + rt.target
+					if r.URL.RawQuery != "" {
+						targetURL += "?" + r.URL.RawQuery
 					}
-					if rt.rewriteGW {
-						body = rewriteCloudGatewayJSON(body, cfg.URL)
+					// Use a detached timeout so one cancelled caller doesn't abort
+					// other coalesced callers waiting on the same response.
+					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+					defer cancel()
+					outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+					if err != nil {
+						return cloudCacheEntry{}, err
 					}
-					entry := cloudCacheEntry{
-						status:      resp.StatusCode,
-						contentType: ct,
-						body:        body,
-						expires:     time.Now().Add(rt.cacheTTL),
+					outReq.Header.Set("Authorization", "Bearer "+cfg.EffectiveAdminKey())
+					outReq.Header.Set("Accept", "application/json")
+					if hasStale && stale.etag != "" {
+						outReq.Header.Set("If-None-Match", stale.etag)
 					}
-					cloudState.putCachedIfGen(cacheKey, startGen, entry)
-					return entry, nil
+					resp, err := client.Do(outReq)
+					if err != nil {
+						cloudmode.SetHealth(false, err.Error())
+						return cloudCacheEntry{status: http.StatusBadGateway, contentType: "application/json"}, err
+					}
+					defer resp.Body.Close()
+					if hasStale && resp.StatusCode == http.StatusNotModified {
+						cloudmode.SetHealth(true, "")
+						if refreshed, ok := cloudState.refreshCachedIfGen(cacheKey, startGen, rt.cacheTTL); ok {
+							return refreshed, nil
+						}
+						stale.expires = time.Now().Add(rt.cacheTTL)
+						return stale, nil
+					}
+					body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+					if err != nil {
+						return cloudCacheEntry{}, err
+					}
+					ct := resp.Header.Get("Content-Type")
+					if ct == "" {
+						ct = "application/json"
+					}
+					if resp.StatusCode == http.StatusOK {
+						cloudmode.SetHealth(true, "")
+						if rt.unwrapData {
+							body = unwrapJSONData(body)
+						}
+						if rt.rewriteGW {
+							body = rewriteCloudGatewayJSON(body, cfg.URL)
+						}
+						now := time.Now()
+						etag := strings.TrimSpace(resp.Header.Get("ETag"))
+						var staleUntil time.Time
+						if etag != "" {
+							staleUntil = now.Add(cloudStaleKeep)
+						}
+						entry := cloudCacheEntry{
+							status:      resp.StatusCode,
+							contentType: ct,
+							etag:        etag,
+							body:        body,
+							expires:     now.Add(rt.cacheTTL),
+							staleUntil:  staleUntil,
+						}
+						cloudState.putCachedIfGen(cacheKey, startGen, entry)
+						return entry, nil
+					}
+					return cloudCacheEntry{status: resp.StatusCode, contentType: ct, body: body}, nil
 				}
-				return cloudCacheEntry{status: resp.StatusCode, contentType: ct, body: body}, nil
 			})
 			if ferr != nil {
 				if e.status == http.StatusBadGateway {
@@ -849,11 +1079,7 @@ func cloudProxy(next http.Handler) http.Handler {
 				fail(rw, ferr)
 				return
 			}
-			if e.contentType != "" {
-				rw.Header().Set("Content-Type", e.contentType)
-			}
-			rw.WriteHeader(e.status)
-			_, _ = rw.Write(e.body)
+			writeCachedEntry(rw, r, e)
 			return
 		}
 
@@ -921,7 +1147,195 @@ func cloudProxy(next http.Handler) http.Handler {
 	})
 }
 
-func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handler, client *http.Client, cfg cloudmode.Config) {
+func doCloudWebGET(ctx context.Context, client *http.Client, cfg cloudmode.Config, reqPath, rawQuery, accept, ifNoneMatch string) (*http.Response, error) {
+	webBase := cfg.EffectiveWebURL()
+	do := func(refresh bool) (*http.Response, error) {
+		cookies, err := cloudState.webCookies(ctx, webBase, cfg.WebBasicUser, cfg.WebBasicPass, cfg.WebKey, refresh)
+		if err != nil {
+			return nil, err
+		}
+		targetURL := webBase + reqPath
+		if rawQuery != "" {
+			targetURL += "?" + rawQuery
+		}
+		outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		if accept != "" {
+			outReq.Header.Set("Accept", accept)
+		}
+		if ifNoneMatch != "" {
+			outReq.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		applyBasicAuth(outReq, cfg.WebBasicUser, cfg.WebBasicPass)
+		for _, c := range cookies {
+			outReq.AddCookie(c)
+		}
+		return client.Do(outReq)
+	}
+	resp, err := do(false)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && !isBasicAuthChallenge(resp) {
+		resp.Body.Close()
+		resp, err = do(true)
+	}
+	return resp, err
+}
+
+func proxyCachedCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Client, cfg cloudmode.Config, rt cloudRoute) {
+	cacheKey := "WEB GET " + r.URL.Path + "?" + r.URL.RawQuery
+	if e, hit := cloudState.getCached(cacheKey); hit {
+		writeCachedEntry(rw, r, e)
+		return
+	}
+	e, ferr := cloudState.doCoalesced(cacheKey, func() (cloudCacheEntry, error) {
+		if hit, ok, stale, hasStale := cloudState.lookupCached(cacheKey); ok {
+			return hit, nil
+		} else {
+			startGen := cloudState.gen()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			inm := ""
+			if hasStale {
+				inm = stale.etag
+			}
+			resp, err := doCloudWebGET(ctx, client, cfg, r.URL.Path, r.URL.RawQuery, r.Header.Get("Accept"), inm)
+			if err != nil {
+				return cloudCacheEntry{status: http.StatusBadGateway, contentType: "application/json"}, err
+			}
+			defer resp.Body.Close()
+			if hasStale && resp.StatusCode == http.StatusNotModified {
+				if refreshed, ok := cloudState.refreshCachedIfGen(cacheKey, startGen, rt.cacheTTL); ok {
+					return refreshed, nil
+				}
+				stale.expires = time.Now().Add(rt.cacheTTL)
+				return stale, nil
+			}
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+			if err != nil {
+				return cloudCacheEntry{}, err
+			}
+			ct := resp.Header.Get("Content-Type")
+			if isProxyNotFound(resp.StatusCode, ct, body) {
+				return cloudCacheEntry{status: http.StatusBadGateway, contentType: "application/json", body: []byte(`{"code":"cloud_web_proxy_404","error":"` + cloudWebProxy404Msg + `"}`)}, nil
+			}
+			entry := cloudCacheEntry{
+				status:       resp.StatusCode,
+				contentType:  ct,
+				etag:         strings.TrimSpace(resp.Header.Get("ETag")),
+				lastModified: resp.Header.Get("Last-Modified"),
+				cacheControl: resp.Header.Get("Cache-Control"),
+				body:         body,
+			}
+			if resp.StatusCode == http.StatusOK {
+				now := time.Now()
+				entry.expires = now.Add(rt.cacheTTL)
+				if entry.etag != "" {
+					entry.staleUntil = now.Add(cloudStaleKeep)
+				}
+				cloudState.putCachedIfGen(cacheKey, startGen, entry)
+			}
+			return entry, nil
+		}
+	})
+	if ferr != nil {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"error": "云端 Web 管理接口请求失败: " + ferr.Error()})
+		return
+	}
+	writeCachedEntry(rw, r, e)
+}
+
+func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handler, client *http.Client, cfg cloudmode.Config, rt cloudRoute) {
+	if r.Method == http.MethodGet && rt.cacheTTL > 0 {
+		cacheKey := "LIB GET " + r.URL.Path + "?" + r.URL.RawQuery
+		if e, hit := cloudState.getCached(cacheKey); hit {
+			writeCachedEntry(rw, r, e)
+			return
+		}
+		isRootLib := r.URL.Path == "/api/library"
+		e, ferr := cloudState.doCoalesced(cacheKey, func() (cloudCacheEntry, error) {
+			if hit, ok, _, _ := cloudState.lookupCached(cacheKey); ok {
+				return hit, nil
+			}
+			startGen := cloudState.gen()
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			// Fetch cloud /api/library and local /api/library concurrently so the
+			// merge doesn't pay both latencies back-to-back.
+			var (
+				localRec *httptest.ResponseRecorder
+				localWG  sync.WaitGroup
+			)
+			if isRootLib {
+				localWG.Add(1)
+				go func() {
+					defer localWG.Done()
+					localReq := httptest.NewRequest(http.MethodGet, "/api/library", nil).WithContext(ctx)
+					rec := httptest.NewRecorder()
+					next.ServeHTTP(rec, localReq)
+					localRec = rec
+				}()
+			}
+			resp, err := doCloudWebGET(ctx, client, cfg, r.URL.Path, r.URL.RawQuery, r.Header.Get("Accept"), "")
+			if err != nil {
+				localWG.Wait()
+				return cloudCacheEntry{status: http.StatusBadGateway, contentType: "application/json"}, err
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+			localWG.Wait()
+			if err != nil {
+				return cloudCacheEntry{}, err
+			}
+			ct := resp.Header.Get("Content-Type")
+			if ct == "" {
+				ct = "application/json"
+			}
+			if isProxyNotFound(resp.StatusCode, ct, body) {
+				return cloudCacheEntry{
+					status:      http.StatusBadGateway,
+					contentType: "application/json",
+					body:        []byte(`{"code":"cloud_web_proxy_404","error":"` + cloudWebProxy404Msg + `"}`),
+				}, nil
+			}
+			entry := cloudCacheEntry{
+				status:       resp.StatusCode,
+				contentType:  ct,
+				etag:         strings.TrimSpace(resp.Header.Get("ETag")),
+				lastModified: resp.Header.Get("Last-Modified"),
+				cacheControl: resp.Header.Get("Cache-Control"),
+				body:         body,
+			}
+			if resp.StatusCode == http.StatusOK && isRootLib && strings.Contains(ct, "json") && localRec != nil && localRec.Code == http.StatusOK {
+				if merged, ok := mergeCloudLibraryBytes(localRec.Body.Bytes(), body); ok {
+					entry.contentType = "application/json"
+					entry.etag = ""
+					entry.body = merged
+				}
+			}
+			if resp.StatusCode == http.StatusOK {
+				now := time.Now()
+				entry.expires = now.Add(rt.cacheTTL)
+				if entry.etag != "" {
+					entry.staleUntil = now.Add(cloudStaleKeep)
+				}
+				cloudState.putCachedIfGen(cacheKey, startGen, entry)
+			}
+			return entry, nil
+		})
+		if ferr != nil {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"error": "云端资源库请求失败: " + ferr.Error()})
+			return
+		}
+		writeCachedEntry(rw, r, e)
+		return
+	}
+
 	var reqBody []byte
 	if r.Body != nil {
 		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 16<<20))
@@ -977,6 +1391,9 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 		writeProxy404(rw)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		cloudState.clearCache()
+	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(ct, "json") {
 		if merged, ok := mergeCloudLibraryView(r, next, body); ok {
 			rw.Header().Set("Content-Type", "application/json")
@@ -990,11 +1407,7 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 	_, _ = rw.Write(body)
 }
 
-// mergeCloudLibraryView overlays cloud Instructions, MCP, and Skills fields
-// onto the local GET /api/library JSON so local agents, hooks, env, subagents,
-// commands, rules, plugins, and projects remain intact.
-func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte) ([]byte, bool) {
-	// Skip full JSON parsing for small sub-route responses that don't carry a library view.
+func isFullLibraryPayload(cloudBody []byte) (map[string]json.RawMessage, bool) {
 	if !bytes.Contains(cloudBody, []byte(`"instructions"`)) {
 		return nil, false
 	}
@@ -1002,7 +1415,6 @@ func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte)
 	if err := json.Unmarshal(cloudBody, &cloudObj); err != nil || cloudObj == nil {
 		return nil, false
 	}
-	// Only merge full library view payloads; pass small sub-route responses straight through.
 	if _, hasInstr := cloudObj["instructions"]; !hasInstr {
 		return nil, false
 	}
@@ -1011,14 +1423,16 @@ func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte)
 	if !hasServers && !hasSkills {
 		return nil, false
 	}
-	localReq := httptest.NewRequest(http.MethodGet, "/api/library", nil).WithContext(r.Context())
-	rec := httptest.NewRecorder()
-	next.ServeHTTP(rec, localReq)
-	if rec.Code != http.StatusOK {
+	return cloudObj, true
+}
+
+func mergeCloudLibraryBytes(localBody, cloudBody []byte) ([]byte, bool) {
+	cloudObj, ok := isFullLibraryPayload(cloudBody)
+	if !ok {
 		return nil, false
 	}
 	var localObj map[string]json.RawMessage
-	if err := json.Unmarshal(rec.Body.Bytes(), &localObj); err != nil || localObj == nil {
+	if err := json.Unmarshal(localBody, &localObj); err != nil || localObj == nil {
 		return nil, false
 	}
 	for _, k := range cloudLibraryFields {
@@ -1031,6 +1445,22 @@ func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte)
 		return nil, false
 	}
 	return out, true
+}
+
+// mergeCloudLibraryView overlays cloud Instructions, MCP, and Skills fields
+// onto the local GET /api/library JSON so local agents, hooks, env, subagents,
+// commands, rules, plugins, and projects remain intact.
+func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte) ([]byte, bool) {
+	if _, ok := isFullLibraryPayload(cloudBody); !ok {
+		return nil, false
+	}
+	localReq := httptest.NewRequest(http.MethodGet, "/api/library", nil).WithContext(r.Context())
+	rec := httptest.NewRecorder()
+	next.ServeHTTP(rec, localReq)
+	if rec.Code != http.StatusOK {
+		return nil, false
+	}
+	return mergeCloudLibraryBytes(rec.Body.Bytes(), cloudBody)
 }
 
 func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Client, cfg cloudmode.Config) {
@@ -1057,6 +1487,9 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 		}
 		if acc := r.Header.Get("Accept"); acc != "" {
 			outReq.Header.Set("Accept", acc)
+		}
+		if inm := r.Header.Get("If-None-Match"); inm != "" {
+			outReq.Header.Set("If-None-Match", inm)
 		}
 		applyBasicAuth(outReq, cfg.WebBasicUser, cfg.WebBasicPass)
 		for _, c := range cookies {
@@ -1099,19 +1532,40 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 		rw.Header().Set("Content-Disposition", cd)
 	}
-	if r.Method == http.MethodPost && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	if et := resp.Header.Get("ETag"); et != "" {
+		rw.Header().Set("ETag", et)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "" {
+		rw.Header().Set("Cache-Control", cc)
+	}
+	if lm := resp.Header.Get("Last-Modified"); lm != "" {
+		rw.Header().Set("Last-Modified", lm)
+	}
+	if resp.ContentLength >= 0 {
+		rw.Header().Set("Content-Length", fmt.Sprint(resp.ContentLength))
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		cloudState.clearCache()
 	}
 	rw.WriteHeader(resp.StatusCode)
+	if resp.StatusCode == http.StatusNotModified {
+		return
+	}
+	streaming := strings.Contains(strings.ToLower(ct), "text/event-stream") ||
+		(resp.ContentLength < 0 && strings.Contains(r.URL.Path, "trace"))
 	fl, _ := rw.(http.Flusher)
-	buf := make([]byte, 32*1024)
+	bufPtr := cloudCopyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer cloudCopyBufPool.Put(bufPtr)
+	if !streaming || fl == nil {
+		_, _ = io.CopyBuffer(rw, resp.Body, buf)
+		return
+	}
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			_, _ = rw.Write(buf[:n])
-			if fl != nil {
-				fl.Flush()
-			}
+			fl.Flush()
 		}
 		if rerr != nil {
 			break
@@ -1129,19 +1583,33 @@ func unwrapJSONData(body []byte) []byte {
 	return body
 }
 
+// rewriteCloudGatewayJSON rewrites only the small top-level "gateway" object
+// using json.RawMessage so large "providers" arrays stay untouched and unparsed.
 func rewriteCloudGatewayJSON(body []byte, cloudURL string) []byte {
-	var obj map[string]any
+	if !bytes.Contains(body, []byte(`"gateway"`)) {
+		return body
+	}
+	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body
 	}
-	gw, ok := obj["gateway"].(map[string]any)
-	if !ok {
+	rawGW, ok := obj["gateway"]
+	if !ok || len(rawGW) == 0 {
+		return body
+	}
+	var gw map[string]any
+	if err := json.Unmarshal(rawGW, &gw); err != nil || gw == nil {
 		return body
 	}
 	gw["url"] = cloudURL
 	gw["cloud"] = true
 	gw["running"] = true
 	gw["mine"] = false
+	newGW, err := json.Marshal(gw)
+	if err != nil {
+		return body
+	}
+	obj["gateway"] = newGW
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body

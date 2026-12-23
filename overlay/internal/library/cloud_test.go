@@ -112,3 +112,37 @@ func TestSyncCloudLibraryMergesAndRespectsETag(t *testing.T) {
 		t.Fatalf("expected Team Rules instruction set in library.Read, got %+v", v.Instructions.Sets)
 	}
 }
+
+func TestUseRemoteLibrariesSkipsCloudBorrowID(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	if _, err := SetBorrow(CloudBorrowID, true); err != nil {
+		t.Fatalf("SetBorrow(%q): %v", CloudBorrowID, err)
+	}
+	if _, err := SetBorrow("other-remote", true); err != nil {
+		t.Fatalf("SetBorrow(other-remote): %v", err)
+	}
+
+	orig := useRemoteLibrary
+	t.Cleanup(func() { useRemoteLibrary = orig })
+
+	var called []string
+	useRemoteLibrary = func(_ context.Context, id string) (*BorrowResult, error) {
+		called = append(called, id)
+		return &BorrowResult{}, nil
+	}
+
+	UseRemoteLibraries(context.Background())
+
+	for _, id := range called {
+		if id == CloudBorrowID {
+			t.Fatalf("UseRemoteLibraries must skip CloudBorrowID (%q), called=%v", CloudBorrowID, called)
+		}
+	}
+	if len(called) != 1 || called[0] != "other-remote" {
+		t.Fatalf("UseRemoteLibraries called = %v, want [other-remote]", called)
+	}
+}

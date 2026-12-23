@@ -41,15 +41,15 @@ type cloudModelsResp struct {
 }
 
 type cloudModel struct {
-	ID              string `json:"id"`
-	DisplayName     string `json:"display_name"`
-	OwnedBy         string `json:"owned_by"`
-	Kind            string `json:"kind"`
-	ContextWindow   int    `json:"context_window"`
-	ContextLength   int    `json:"context_length"`
-	MaxInputTokens  int    `json:"max_input_tokens"`
-	MaxOutputTokens int    `json:"max_output_tokens"`
-	Reasoning       bool   `json:"reasoning"`
+	ID              string   `json:"id"`
+	DisplayName     string   `json:"display_name"`
+	OwnedBy         string   `json:"owned_by"`
+	Kind            string   `json:"kind"`
+	ContextWindow   int      `json:"context_window"`
+	ContextLength   int      `json:"context_length"`
+	MaxInputTokens  int      `json:"max_input_tokens"`
+	MaxOutputTokens int      `json:"max_output_tokens"`
+	Reasoning       bool     `json:"reasoning"`
 	ReasoningLevels []string `json:"reasoning_levels"`
 	SupportedLevels []struct {
 		Effort string `json:"effort"`
@@ -98,7 +98,7 @@ type cloudRoutingGroup struct {
 	Name    string   `json:"name"`
 	Icons   []string `json:"icons"`
 	Members []string `json:"members"`
-	Off     bool     `json:"off"`
+	Off     []string `json:"off"`
 }
 
 type cloudCacheFile struct {
@@ -120,6 +120,19 @@ type cloudSnapshot struct {
 	loaded    bool
 }
 
+type cloudEndpointState struct {
+	etag string
+	body []byte
+}
+
+type cloudSyncCache struct {
+	url       string
+	models    cloudEndpointState
+	providers cloudEndpointState
+	groups    cloudEndpointState
+	rawHash   string
+}
+
 // CloudCounts summarizes the last synced cloud catalog.
 type CloudCounts struct {
 	Models    int       `json:"models"`
@@ -128,13 +141,23 @@ type CloudCounts struct {
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
+// CloudSyncResult holds a validated catalog fetched by FetchCloud. Call Apply
+// after persisting config so Save & Sync needs only one wave of 3 GETs.
+type CloudSyncResult struct {
+	Counts CloudCounts
+	cf     cloudCacheFile
+	state  cloudSyncCache
+}
+
 var (
-	cloudMu       sync.RWMutex
-	cloudSnap     cloudSnapshot
-	cloudDiskOnce sync.Once
-	cloudSyncing  atomic.Bool
-	cloudSoonMu   sync.Mutex
-	cloudSoonAt   time.Time
+	cloudMu        sync.RWMutex
+	cloudSnap      cloudSnapshot
+	cloudSyncState cloudSyncCache
+	cloudDiskOnce  sync.Once
+	cloudSyncing   atomic.Bool
+	cloudSyncDirty atomic.Bool
+	cloudSoonMu    sync.Mutex
+	cloudSoonAt    time.Time
 )
 
 func cloudCachePath() string { return filepath.Join(settings.Dir(), cloudCacheName) }
@@ -144,7 +167,7 @@ func loadCloudSnap() cloudSnapshot {
 		if b, err := os.ReadFile(cloudCachePath()); err == nil {
 			var cf cloudCacheFile
 			if json.Unmarshal(b, &cf) == nil && cf.URL != "" && strings.EqualFold(cf.URL, cloudmode.TargetURL()) {
-				snap := buildCloudSnapshot(cf)
+				snap := buildCloudSnapshot(cf, "")
 				cloudMu.Lock()
 				if !cloudSnap.loaded {
 					cloudSnap = snap
@@ -172,6 +195,7 @@ func CloudCatalogCounts() CloudCounts {
 func ResetCloudCatalog() {
 	cloudMu.Lock()
 	cloudSnap = cloudSnapshot{}
+	cloudSyncState = cloudSyncCache{}
 	cloudMu.Unlock()
 	_ = os.Remove(cloudCachePath())
 	Changed()
@@ -199,9 +223,22 @@ func cloudGroupEntries() []Entry {
 	return slices.Clone(loadCloudSnap().groups)
 }
 
-func buildCloudSnapshot(cf cloudCacheFile) cloudSnapshot {
+func rawCloudHash(baseURL string, models, providers, groups []byte) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, baseURL)
+	h.Write([]byte{0})
+	h.Write(models)
+	h.Write([]byte{0})
+	h.Write(providers)
+	h.Write([]byte{0})
+	h.Write(groups)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:8])
+}
+
+func buildCloudSnapshot(cf cloudCacheFile, rawHash string) cloudSnapshot {
 	base := strings.TrimRight(cf.URL, "/")
-	provByID := make(map[string]cloudProviderRow, len(cf.Providers))
 	provList := make([]Provider, 0, len(cf.Providers))
 	provPtrs := make(map[string]*Provider, len(cf.Providers))
 
@@ -209,7 +246,6 @@ func buildCloudSnapshot(cf cloudCacheFile) cloudSnapshot {
 		if pr.ID == "" {
 			continue
 		}
-		provByID[pr.ID] = pr
 		p := Provider{
 			ID:        pr.ID,
 			Name:      pr.Name,
@@ -225,7 +261,7 @@ func buildCloudSnapshot(cf cloudCacheFile) cloudSnapshot {
 		}
 		provList = append(provList, p)
 	}
-	// Ensure pointers point to the stable slice elements (or dedicated copies).
+	// Ensure pointers point to dedicated copies independent of the returned slice.
 	for i := range provList {
 		cp := provList[i]
 		provPtrs[cp.ID] = &cp
@@ -379,17 +415,20 @@ func buildCloudSnapshot(cf cloudCacheFile) cloudSnapshot {
 		}
 	}
 
-	raw, _ := json.Marshal(struct {
-		URL       string
-		Models    []cloudModel
-		Providers []cloudProviderRow
-		Groups    []cloudRoutingGroup
-	}{cf.URL, cf.Models, cf.Providers, cf.Groups})
-	sum := sha256.Sum256(raw)
+	if rawHash == "" {
+		raw, _ := json.Marshal(struct {
+			URL       string
+			Models    []cloudModel
+			Providers []cloudProviderRow
+			Groups    []cloudRoutingGroup
+		}{cf.URL, cf.Models, cf.Providers, cf.Groups})
+		sum := sha256.Sum256(raw)
+		rawHash = hex.EncodeToString(sum[:8])
+	}
 
 	return cloudSnapshot{
 		url:       cf.URL,
-		hash:      hex.EncodeToString(sum[:8]),
+		hash:      rawHash,
 		providers: provList,
 		models:    modelEntries,
 		groups:    groupEntries,
@@ -403,31 +442,37 @@ func buildCloudSnapshot(cf cloudCacheFile) cloudSnapshot {
 	}
 }
 
-func cloudGetJSON(ctx context.Context, client *http.Client, baseURL, path, bearer string, extra map[string]string, dst any) error {
+func cloudGetRaw(ctx context.Context, client *http.Client, baseURL, path, bearer string, extra map[string]string, ifNoneMatch string) (body []byte, etag string, notModified bool, err error) {
 	req, err := cloudmode.NewRequest(ctx, http.MethodGet, baseURL, path, bearer)
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
 	for k, v := range extra {
 		req.Header.Set(k, v)
 	}
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, ifNoneMatch, true, nil
+	}
+	body, err = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return err
+		return nil, "", false, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(string(body))
 		if len(msg) > 200 {
 			msg = msg[:200]
 		}
-		return fmt.Errorf("%s answered %d: %s", path, resp.StatusCode, msg)
+		return nil, "", false, fmt.Errorf("%s answered %d: %s", path, resp.StatusCode, msg)
 	}
-	return json.Unmarshal(body, dst)
+	return body, strings.TrimSpace(resp.Header.Get("ETag")), false, nil
 }
 
 var cloudModelHeaders = map[string]string{
@@ -438,12 +483,37 @@ var cloudModelHeaders = map[string]string{
 	DecidersHeader:    "1",
 }
 
-// ProbeCloud checks connectivity against baseURL using read-only GET requests
-// without modifying local state or cloud data.
-func ProbeCloud(ctx context.Context, baseURL, adminKey, agentKey, webKey string) (CloudCounts, error) {
+func fetchCloudTriple(ctx context.Context, client *http.Client, baseURL, adminKey, agentKey string, prev cloudSyncCache) (
+	mBody, pBody, gBody []byte,
+	mTag, pTag, gTag string,
+	m304, p304, g304 bool,
+	mErr, pErr, gErr error,
+) {
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		mBody, mTag, m304, mErr = cloudGetRaw(ctx, client, baseURL, "/v1/models", agentKey, cloudModelHeaders, prev.models.etag)
+	}()
+	go func() {
+		defer wg.Done()
+		pBody, pTag, p304, pErr = cloudGetRaw(ctx, client, baseURL, "/v1/magpie/admin/providers", adminKey, nil, prev.providers.etag)
+	}()
+	go func() {
+		defer wg.Done()
+		gBody, gTag, g304, gErr = cloudGetRaw(ctx, client, baseURL, "/v1/magpie/admin/routing-groups", adminKey, nil, prev.groups.etag)
+	}()
+	wg.Wait()
+	return
+}
+
+// FetchCloud validates baseURL/keys with a single parallel wave of 3 read-only
+// GETs without touching local state or disk. Save & Sync calls Apply after
+// saving cloud-mode.json so it never double-fetches the same 3 endpoints.
+func FetchCloud(ctx context.Context, baseURL, adminKey, agentKey string) (*CloudSyncResult, error) {
 	baseURL, _, err := cloudmode.NormalizeURL(baseURL)
 	if err != nil {
-		return CloudCounts{}, err
+		return nil, err
 	}
 	adminKey = strings.TrimSpace(adminKey)
 	agentKey = strings.TrimSpace(agentKey)
@@ -454,70 +524,205 @@ func ProbeCloud(ctx context.Context, baseURL, adminKey, agentKey, webKey string)
 		agentKey = adminKey
 	}
 	if adminKey == "" {
-		return CloudCounts{}, errors.New("API key is required")
+		return nil, errors.New("API key is required")
 	}
-	client := cloudmode.HTTPClient(15 * time.Second)
+	client := cloudmode.HTTPClient(20 * time.Second)
+	mBody, pBody, gBody, mTag, pTag, gTag, _, _, _, mErr, pErr, gErr := fetchCloudTriple(ctx, client, baseURL, adminKey, agentKey, cloudSyncCache{})
+	if mErr != nil {
+		return nil, fmt.Errorf("model list (/v1/models): %w", mErr)
+	}
 	var mr cloudModelsResp
-	if err := cloudGetJSON(ctx, client, baseURL, "/v1/models", agentKey, cloudModelHeaders, &mr); err != nil {
-		return CloudCounts{}, fmt.Errorf("model list (/v1/models): %w", err)
+	if err := json.Unmarshal(mBody, &mr); err != nil {
+		return nil, fmt.Errorf("model list (/v1/models): %w", err)
 	}
-	counts := CloudCounts{Models: len(mr.Data), UpdatedAt: time.Now()}
 	var pr cloudProvidersResp
-	if err := cloudGetJSON(ctx, client, baseURL, "/v1/magpie/admin/providers", adminKey, nil, &pr); err == nil {
-		counts.Providers = len(pr.Providers)
+	if pErr == nil {
+		if err := json.Unmarshal(pBody, &pr); err != nil {
+			log.Printf("cloud: admin providers parse skipped: %v", err)
+			pBody, pTag = nil, ""
+		}
+	} else {
+		log.Printf("cloud: admin providers read skipped: %v", pErr)
+		pBody, pTag = nil, ""
 	}
 	var gr cloudGroupsResp
-	if err := cloudGetJSON(ctx, client, baseURL, "/v1/magpie/admin/routing-groups", adminKey, nil, &gr); err == nil {
-		counts.Groups = len(gr.Groups)
+	if gErr == nil {
+		if err := json.Unmarshal(gBody, &gr); err != nil {
+			log.Printf("cloud: admin routing-groups parse skipped: %v", err)
+			gBody, gTag = nil, ""
+		}
+	} else {
+		log.Printf("cloud: admin routing-groups read skipped: %v", gErr)
+		gBody, gTag = nil, ""
 	}
-	return counts, nil
+	cf := cloudCacheFile{
+		URL:       baseURL,
+		UpdatedAt: time.Now(),
+		Models:    mr.Data,
+		Providers: pr.Providers,
+		Groups:    gr.Groups,
+		GWGroups:  pr.Gateway.Groups,
+	}
+	rawHash := rawCloudHash(baseURL, mBody, pBody, gBody)
+	return &CloudSyncResult{
+		Counts: CloudCounts{
+			Models:    len(mr.Data),
+			Providers: len(pr.Providers),
+			Groups:    len(gr.Groups),
+			UpdatedAt: cf.UpdatedAt,
+		},
+		cf: cf,
+		state: cloudSyncCache{
+			url:       baseURL,
+			models:    cloudEndpointState{etag: mTag, body: mBody},
+			providers: cloudEndpointState{etag: pTag, body: pBody},
+			groups:    cloudEndpointState{etag: gTag, body: gBody},
+			rawHash:   rawHash,
+		},
+	}, nil
+}
+
+// Apply installs a result returned by FetchCloud into memory and disk.
+func (r *CloudSyncResult) Apply() CloudCounts {
+	if r == nil {
+		return CloudCounts{}
+	}
+	snap := buildCloudSnapshot(r.cf, r.state.rawHash)
+	cloudMu.Lock()
+	changed := snap.hash != cloudSnap.hash || !cloudSnap.loaded
+	cloudSnap = snap
+	cloudSyncState = r.state
+	cloudMu.Unlock()
+
+	if changed || !fileExists(cloudCachePath()) {
+		if b, err := json.Marshal(r.cf); err == nil {
+			_ = os.MkdirAll(filepath.Dir(cloudCachePath()), 0o700)
+			_ = edit.WriteAtomic(cloudCachePath(), b)
+		}
+	}
+	cloudmode.SetHealth(true, "")
+	if changed {
+		Changed()
+		catalog.Touched()
+	}
+	return snap.counts
+}
+
+// ProbeCloud checks connectivity against baseURL using parallel read-only GET
+// requests without modifying local state or cloud data.
+func ProbeCloud(ctx context.Context, baseURL, adminKey, agentKey, webKey string) (CloudCounts, error) {
+	res, err := FetchCloud(ctx, baseURL, adminKey, agentKey)
+	if err != nil {
+		return CloudCounts{}, err
+	}
+	return res.Counts, nil
 }
 
 // SyncCloudNow fetches the cloud server's models, providers, and routing groups
-// (strictly read-only GETs), updates the in-memory and on-disk snapshots, and
-// notifies agents when the catalog changes.
+// (strictly read-only GETs, with If-None-Match and raw-body hash short-circuits),
+// updates snapshots only when changed, and notifies agents on changes.
 func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 	cfg := cloudmode.Load()
 	if !cfg.Configured() {
 		cloudmode.SetHealth(false, "cloud server not configured")
 		return CloudCounts{}, errors.New("cloud server not configured")
 	}
+
+	cloudMu.RLock()
+	prev := cloudSyncState
+	snapLoaded := cloudSnap.loaded && strings.EqualFold(cloudSnap.url, cfg.URL)
+	snapCounts := cloudSnap.counts
+	snapHash := cloudSnap.hash
+	cloudMu.RUnlock()
+	if !strings.EqualFold(prev.url, cfg.URL) {
+		prev = cloudSyncCache{}
+	}
+
 	client := cloudmode.HTTPClient(20 * time.Second)
-
-	var (
-		mr    cloudModelsResp
-		mrErr error
-		pr    cloudProvidersResp
-		prErr error
-		gr    cloudGroupsResp
-		grErr error
-		wg    sync.WaitGroup
+	mBody, pBody, gBody, mTag, pTag, gTag, m304, p304, g304, mErr, pErr, gErr := fetchCloudTriple(
+		ctx, client, cfg.URL, cfg.EffectiveAdminKey(), cfg.EffectiveAgentKey(), prev,
 	)
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		mrErr = cloudGetJSON(ctx, client, cfg.URL, "/v1/models", cfg.EffectiveAgentKey(), cloudModelHeaders, &mr)
-	}()
-	go func() {
-		defer wg.Done()
-		prErr = cloudGetJSON(ctx, client, cfg.URL, "/v1/magpie/admin/providers", cfg.EffectiveAdminKey(), nil, &pr)
-	}()
-	go func() {
-		defer wg.Done()
-		grErr = cloudGetJSON(ctx, client, cfg.URL, "/v1/magpie/admin/routing-groups", cfg.EffectiveAdminKey(), nil, &gr)
-	}()
-	wg.Wait()
+	if mErr != nil {
+		cloudmode.SetHealth(false, mErr.Error())
+		return CloudCounts{}, mErr
+	}
+	if pErr != nil {
+		log.Printf("cloud: admin providers read skipped: %v", pErr)
+	}
+	if gErr != nil {
+		log.Printf("cloud: admin routing-groups read skipped: %v", gErr)
+	}
 
-	if mrErr != nil {
-		cloudmode.SetHealth(false, mrErr.Error())
-		return CloudCounts{}, mrErr
+	// Fast path: every endpoint returned 304 Not Modified and we already have a snapshot.
+	if m304 && (p304 || pErr != nil) && (g304 || gErr != nil) && snapLoaded {
+		cloudmode.SetHealth(true, "")
+		return snapCounts, nil
 	}
-	if prErr != nil {
-		log.Printf("cloud: admin providers read skipped: %v", prErr)
+
+	nextState := cloudSyncCache{url: cfg.URL}
+	if m304 {
+		nextState.models = prev.models
+	} else {
+		nextState.models = cloudEndpointState{etag: mTag, body: mBody}
 	}
-	if grErr != nil {
-		log.Printf("cloud: admin routing-groups read skipped: %v", grErr)
+	switch {
+	case p304:
+		nextState.providers = prev.providers
+	case pErr != nil:
+		nextState.providers = prev.providers
+	default:
+		nextState.providers = cloudEndpointState{etag: pTag, body: pBody}
 	}
+	switch {
+	case g304:
+		nextState.groups = prev.groups
+	case gErr != nil:
+		nextState.groups = prev.groups
+	default:
+		nextState.groups = cloudEndpointState{etag: gTag, body: gBody}
+	}
+
+	rawHash := rawCloudHash(cfg.URL, nextState.models.body, nextState.providers.body, nextState.groups.body)
+	nextState.rawHash = rawHash
+
+	// Second fast path: server returned 200 without ETag, but raw bytes are identical.
+	if snapLoaded && rawHash == snapHash && fileExists(cloudCachePath()) {
+		cloudMu.Lock()
+		cloudSyncState = nextState
+		cloudMu.Unlock()
+		cloudmode.SetHealth(true, "")
+		return snapCounts, nil
+	}
+
+	var mr cloudModelsResp
+	if len(nextState.models.body) > 0 {
+		if err := json.Unmarshal(nextState.models.body, &mr); err != nil {
+			cloudmode.SetHealth(false, err.Error())
+			return CloudCounts{}, err
+		}
+	}
+	var pr cloudProvidersResp
+	if len(nextState.providers.body) > 0 {
+		if err := json.Unmarshal(nextState.providers.body, &pr); err != nil {
+			log.Printf("cloud: admin providers parse skipped: %v", err)
+			nextState.providers = prev.providers
+			if len(prev.providers.body) > 0 {
+				_ = json.Unmarshal(prev.providers.body, &pr)
+			}
+		}
+	}
+	var gr cloudGroupsResp
+	if len(nextState.groups.body) > 0 {
+		if err := json.Unmarshal(nextState.groups.body, &gr); err != nil {
+			log.Printf("cloud: admin routing-groups parse skipped: %v", err)
+			nextState.groups = prev.groups
+			if len(prev.groups.body) > 0 {
+				_ = json.Unmarshal(prev.groups.body, &gr)
+			}
+		}
+	}
+	rawHash = rawCloudHash(cfg.URL, nextState.models.body, nextState.providers.body, nextState.groups.body)
+	nextState.rawHash = rawHash
 
 	cf := cloudCacheFile{
 		URL:       cfg.URL,
@@ -527,11 +732,12 @@ func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 		Groups:    gr.Groups,
 		GWGroups:  pr.Gateway.Groups,
 	}
-	snap := buildCloudSnapshot(cf)
+	snap := buildCloudSnapshot(cf, rawHash)
 
 	cloudMu.Lock()
 	changed := snap.hash != cloudSnap.hash || !cloudSnap.loaded
 	cloudSnap = snap
+	cloudSyncState = nextState
 	cloudMu.Unlock()
 
 	if changed || !fileExists(cloudCachePath()) {
@@ -550,10 +756,12 @@ func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 }
 
 // SyncCloudSoon triggers a debounced background catalog refresh after a cloud
-// write (provider/group/key edit) so local agent pickers stay fresh.
+// write (provider/group/key edit) so local agent pickers stay fresh. Writes
+// arriving during an in-flight sync coalesce into one trailing refresh.
 func SyncCloudSoon() {
 	cloudSoonMu.Lock()
 	if time.Since(cloudSoonAt) < 800*time.Millisecond {
+		cloudSyncDirty.Store(true)
 		cloudSoonMu.Unlock()
 		return
 	}
@@ -561,14 +769,21 @@ func SyncCloudSoon() {
 	cloudSoonMu.Unlock()
 
 	if !cloudSyncing.CompareAndSwap(false, true) {
+		cloudSyncDirty.Store(true)
 		return
 	}
 	go func() {
 		defer cloudSyncing.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if _, err := SyncCloudNow(ctx); err != nil {
-			log.Printf("cloud: refresh after write: %v", err)
+		for {
+			cloudSyncDirty.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			if _, err := SyncCloudNow(ctx); err != nil {
+				log.Printf("cloud: refresh after write: %v", err)
+			}
+			cancel()
+			if !cloudSyncDirty.Swap(false) {
+				return
+			}
 		}
 	}()
 }

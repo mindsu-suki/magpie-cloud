@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/cloudmode"
 )
@@ -96,5 +98,180 @@ func TestCloudSyncAndCatalogInjection(t *testing.T) {
 	}
 	if p, model, ok := Resolve("copilot/claude-sonnet-5"); !ok || p.ID != "copilot" || model != "claude-sonnet-5" {
 		t.Fatalf("Resolve failed: ok=%v p=%+v model=%q", ok, p, model)
+	}
+}
+
+func TestCloudSyncETagAndRawHashShortCircuit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	var useETag atomic.Bool
+	useETag.Store(true)
+	var models304, providers304, groups304 atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var tag, body string
+		switch r.URL.Path {
+		case "/v1/models":
+			tag = `"m-v1"`
+			body = `{"data":[{"id":"openai/gpt-5","display_name":"GPT-5","owned_by":"openai","context_window":200000,"max_output_tokens":32000}]}`
+		case "/v1/magpie/admin/providers":
+			tag = `"p-v1"`
+			body = `{"providers":[{"id":"openai","name":"OpenAI","icon":"openai"}]}`
+		case "/v1/magpie/admin/routing-groups":
+			tag = `"g-v1"`
+			body = `{"groups":[]}`
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if useETag.Load() {
+			if r.Header.Get("If-None-Match") == tag {
+				switch r.URL.Path {
+				case "/v1/models":
+					models304.Add(1)
+				case "/v1/magpie/admin/providers":
+					providers304.Add(1)
+				case "/v1/magpie/admin/routing-groups":
+					groups304.Add(1)
+				}
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", tag)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	defer ResetCloudCatalog()
+	ResetCloudCatalog()
+
+	// 1. Initial sync fetches all 3 bodies.
+	c1, err := SyncCloudNow(context.Background())
+	if err != nil || c1.Models != 1 || c1.Providers != 1 {
+		t.Fatalf("initial sync failed: counts=%+v err=%v", c1, err)
+	}
+	ver1 := heldSeq.Load()
+
+	// 2. Second sync sends If-None-Match and receives 304 on all 3 endpoints.
+	c2, err := SyncCloudNow(context.Background())
+	if err != nil || c2.Models != 1 {
+		t.Fatalf("304 sync failed: counts=%+v err=%v", c2, err)
+	}
+	if models304.Load() != 1 || providers304.Load() != 1 || groups304.Load() != 1 {
+		t.Fatalf("expected 304 on all 3 endpoints, got m=%d p=%d g=%d", models304.Load(), providers304.Load(), groups304.Load())
+	}
+	if heldSeq.Load() != ver1 {
+		t.Fatalf("304 sync must not fire Changed()")
+	}
+
+	// 3. Server omits ETag, raw bodies match -> still short-circuits with no Changed().
+	useETag.Store(false)
+	c3, err := SyncCloudNow(context.Background())
+	if err != nil || c3.Models != 1 || heldSeq.Load() != ver1 {
+		t.Fatalf("raw-hash sync unexpected: counts=%+v err=%v changed=%d->%d", c3, err, ver1, heldSeq.Load())
+	}
+}
+
+func TestCloudFetchParallelAndApply(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	var inFlight, maxInFlight atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		for {
+			cur := maxInFlight.Load()
+			if n <= cur || maxInFlight.CompareAndSwap(cur, n) {
+				break
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+		inFlight.Add(-1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"ds/deepseek-v4","owned_by":"ds"}]}`))
+		case "/v1/magpie/admin/providers":
+			_, _ = w.Write([]byte(`{"providers":[{"id":"ds","name":"DeepSeek"}]}`))
+		case "/v1/magpie/admin/routing-groups":
+			_, _ = w.Write([]byte(`{"groups":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer ResetCloudCatalog()
+
+	res, err := FetchCloud(context.Background(), srv.URL, "sk-admin", "")
+	if err != nil {
+		t.Fatalf("FetchCloud: %v", err)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected FetchCloud to run 3 GETs in parallel, maxInFlight=%d", maxInFlight.Load())
+	}
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	counts := res.Apply()
+	if counts.Models != 1 || counts.Providers != 1 {
+		t.Fatalf("Apply counts = %+v, want 1 model and 1 provider", counts)
+	}
+}
+
+func TestCloudRoutingGroupOffArray(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"group/fast","owned_by":"magpie","display_name":"Fast"}]}`))
+		case "/v1/magpie/admin/providers":
+			_, _ = w.Write([]byte(`{"providers":[{"id":"ds","name":"DeepSeek","off":false}]}`))
+		case "/v1/magpie/admin/routing-groups":
+			_, _ = w.Write([]byte(`{"groups":[{"id":"fast","ref":"group/fast","name":"Fast Team","icons":["deepseek"],"members":["ds/deepseek-v4","or/qwen"],"off":["or/qwen"]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer ResetCloudCatalog()
+	ResetCloudCatalog()
+
+	res, err := FetchCloud(context.Background(), srv.URL, "sk-admin", "")
+	if err != nil {
+		t.Fatalf("FetchCloud: %v", err)
+	}
+	if len(res.cf.Groups) != 1 || res.cf.Groups[0].Name != "Fast Team" {
+		t.Fatalf("FetchCloud groups = %+v, want Fast Team", res.cf.Groups)
+	}
+	if len(res.cf.Groups[0].Off) != 1 || res.cf.Groups[0].Off[0] != "or/qwen" {
+		t.Fatalf("FetchCloud group.Off = %v, want [or/qwen]", res.cf.Groups[0].Off)
+	}
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	c, err := SyncCloudNow(context.Background())
+	if err != nil {
+		t.Fatalf("SyncCloudNow: %v", err)
+	}
+	if c.Groups != 1 {
+		t.Fatalf("SyncCloudNow Groups = %d, want 1", c.Groups)
+	}
+	groups := cloudGroupEntries()
+	if len(groups) != 1 || groups[0].Name != "Fast Team" {
+		t.Fatalf("cloudGroupEntries = %+v, want Fast Team", groups)
 	}
 }
