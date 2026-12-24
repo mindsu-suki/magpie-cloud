@@ -1,5 +1,5 @@
 diff --git a/internal/agent/alma.go b/internal/agent/alma.go
-index 6bc604cd8..d910b07db 100644
+index fc300179..8dccd920 100644
 --- a/internal/agent/alma.go
 +++ b/internal/agent/alma.go
 @@ -47,6 +47,7 @@ import (
@@ -20,18 +20,18 @@ index 6bc604cd8..d910b07db 100644
  // skey is a stash key of this computer's Alma ("alma.takeout") as this
  // side's.
 diff --git a/internal/agent/applied.go b/internal/agent/applied.go
-index 6442e2d76..512431397 100644
+index 8bb0a08c..feb81637 100644
 --- a/internal/agent/applied.go
 +++ b/internal/agent/applied.go
-@@ -15,6 +15,7 @@ import (
+@@ -17,6 +17,7 @@ import (
  	"sync"
  	"time"
  
 +	"github.com/yetone/magpie/internal/cloudmode"
+ 	"github.com/yetone/magpie/internal/edit"
  	"github.com/yetone/magpie/internal/filememo"
  	"github.com/yetone/magpie/internal/gateway"
- 	"github.com/yetone/magpie/internal/lastgood"
-@@ -318,7 +319,7 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
+@@ -343,7 +344,7 @@ func (a *Agent) driftRead(memo *valueMemo) *Drift {
  			return d
  		}
  	}
@@ -41,7 +41,7 @@ index 6442e2d76..512431397 100644
  			return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
  				Detail: a.Name + " was used at " + used.Format("15:04") + " but none of its requests reached magpie — one started before magpie set it up still runs on its old config: restart it"}
 diff --git a/internal/agent/gatewaykey.go b/internal/agent/gatewaykey.go
-index ce84aa800..0a26c2c1e 100644
+index a8d1d4f5..37f42d36 100644
 --- a/internal/agent/gatewaykey.go
 +++ b/internal/agent/gatewaykey.go
 @@ -9,6 +9,7 @@ import (
@@ -121,7 +121,7 @@ index ce84aa800..0a26c2c1e 100644
  	k := keyAt(gw)
  	if wk := gateway.WSLKeyMade(); k == wk && wk != "" {
  		return wk + "-" + agent // the gateway reads it as TokenFor(agent)
-@@ -194,6 +218,9 @@ func agentKey(agent string) string { return agentKeyAt(agent, gateway.URL()) }
+@@ -229,6 +253,9 @@ func agentKey(agent string) string { return agentKeyAt(agent, gateway.URL()) }
  // computer is while a key is asked of it (gateway.LocalKey), kept so after
  // that is turned off again.
  func ourKey(k string) bool {
@@ -131,7 +131,7 @@ index ce84aa800..0a26c2c1e 100644
  	if k == gateway.Token {
  		return true
  	}
-@@ -266,6 +293,9 @@ func gatewayTakes(k string) bool {
+@@ -301,6 +328,9 @@ func gatewayTakes(k string) bool {
  // gateway.Token, the LAN sharing key, the WSL or local key, or one naming
  // the agent (gateway.TokenFor, or the WSL or local key's).
  func gatewayKey(want string) bool {
@@ -142,7 +142,7 @@ index ce84aa800..0a26c2c1e 100644
  		return true
  	}
 diff --git a/internal/agent/reach.go b/internal/agent/reach.go
-index beec4f89e..6f41144dc 100644
+index 8ace41b5..4b8aafe5 100644
 --- a/internal/agent/reach.go
 +++ b/internal/agent/reach.go
 @@ -2,10 +2,12 @@ package agent
@@ -165,8 +165,8 @@ index beec4f89e..6f41144dc 100644
 +	"github.com/yetone/magpie/internal/cloudmode"
  	"github.com/yetone/magpie/internal/gateway"
  	"github.com/yetone/magpie/internal/lazyre"
- 	"github.com/yetone/magpie/internal/netproxy"
-@@ -61,6 +64,20 @@ func realReachProbe(base string) bool {
+ 	"github.com/yetone/magpie/internal/netguard"
+@@ -62,6 +65,20 @@ func realReachProbe(base string) bool {
  var magpieProbe = realMagpieProbe
  
  func realMagpieProbe(base string) bool {
@@ -187,7 +187,7 @@ index beec4f89e..6f41144dc 100644
  	c := &http.Client{Timeout: 3 * time.Second}
  	u, nonce := selfAsk(base)
  	res, err := c.Get(u)
-@@ -454,7 +471,7 @@ func wslMovedFrom(base string) (to, name string) {
+@@ -455,7 +472,7 @@ func wslMovedFrom(base string) (to, name string) {
  // through a proxy that doesn't pass them on to it, while the gateway
  // answers here; nil when they get there, or it isn't known yet.
  func (a *Agent) proxied(on Field, now string) *Drift {
@@ -196,7 +196,7 @@ index beec4f89e..6f41144dc 100644
  		return nil
  	}
  	// with no proxy in the way, nothing is tried; with one, both are asked
-@@ -481,6 +498,9 @@ func (a *Agent) proxied(on Field, now string) *Drift {
+@@ -482,6 +499,9 @@ func (a *Agent) proxied(on Field, now string) *Drift {
  // answeredWithin, so one seen in that stretch before the answer may have
  // been it.
  func (a *Agent) answeredElsewhere(on Field, now string, applied time.Time) *Drift {
@@ -207,7 +207,7 @@ index beec4f89e..6f41144dc 100644
  	if at.IsZero() || !at.After(started) || !at.After(applied) {
  		return nil
 diff --git a/internal/appdir/follow.go b/internal/appdir/follow.go
-index bd0079f43..c192a3072 100644
+index bd0079f4..c192a307 100644
 --- a/internal/appdir/follow.go
 +++ b/internal/appdir/follow.go
 @@ -40,6 +40,8 @@ type envVal struct {
@@ -257,7 +257,7 @@ index bd0079f43..c192a3072 100644
  	v, ok := os.LookupEnv(name)
  	if f == nil {
 diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
-index 09478c087..d8a05f67f 100644
+index 9d6d77a6..7a5bf506 100644
 --- a/internal/gateway/gateway.go
 +++ b/internal/gateway/gateway.go
 @@ -31,6 +31,7 @@ import (
@@ -268,7 +268,7 @@ index 09478c087..d8a05f67f 100644
  	"github.com/yetone/magpie/internal/codexrelay"
  	"github.com/yetone/magpie/internal/egress"
  	"github.com/yetone/magpie/internal/filememo"
-@@ -506,6 +507,9 @@ func SavedURL() string { return "http://" + settings.SavedAddr() }
+@@ -507,6 +508,9 @@ func SavedURL() string { return "http://" + settings.SavedAddr() }
  // URL is the base URL agents use, e.g. http://127.0.0.1:3425: a gateway
  // listening on every interface is reached here on loopback.
  func URL() string {
@@ -279,18 +279,18 @@ index 09478c087..d8a05f67f 100644
  	// the last address's URL, kept: every agent's wiring asks for it,
  	// dozens of times a page's list of agents, and each parsed the
 diff --git a/internal/gui/api.go b/internal/gui/api.go
-index 407b19cbc..2829e331b 100644
+index f18dfaf8..40b2a8ae 100644
 --- a/internal/gui/api.go
 +++ b/internal/gui/api.go
-@@ -37,6 +37,7 @@ import (
+@@ -39,6 +39,7 @@ import (
  	"github.com/yetone/magpie/internal/bark"
  	"github.com/yetone/magpie/internal/catalog"
  	"github.com/yetone/magpie/internal/claudecode"
 +	"github.com/yetone/magpie/internal/cloudmode"
  	"github.com/yetone/magpie/internal/codexcat"
  	"github.com/yetone/magpie/internal/desktopiso"
- 	"github.com/yetone/magpie/internal/filememo"
-@@ -1694,7 +1695,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+ 	"github.com/yetone/magpie/internal/edit"
+@@ -1734,7 +1735,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
  		// is drawn from the start, not held back until providers has come
  		// in (#1519's read waits for the agents); only this process's own,
  		// for one served by another magpie is the providers' read to find
@@ -304,7 +304,7 @@ index 407b19cbc..2829e331b 100644
  			side := map[string]any{"url": gateway.URL(), "running": true, "boot": true}
  			// and MAGPIE_PUBLIC_URL while other machines are let in, which
  			// a page they open (magpie web) shows instead (noahhrreion on
-@@ -2257,6 +2263,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+@@ -2317,6 +2323,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
  	gatewayFixRoutes(mux)
  	gatewayPauseRoutes(mux)
  	gatewayModeRoutes(mux)
@@ -312,20 +312,20 @@ index 407b19cbc..2829e331b 100644
  	if !isWeb(w) {
  		appPageRoutes(mux)
  		remoteRoutes(mux, w)
-@@ -4513,7 +4520,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
+@@ -4574,7 +4581,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
  	speedsAPI(mux)
  	modelPriceRoutes(mux)
  	devListen(mux)
 -	return noFramedAPI(held(mux))
-+	return cloudProxy(noFramedAPI(held(mux)))
++	return noFramedAPI(cloudProxy(held(mux)))
  }
  
  // noFramedAPI turns away a request for /api that no page of the window's
 diff --git a/internal/gui/app.go b/internal/gui/app.go
-index 60ac0f78a..e897f5bfe 100644
+index b811ad4e..634ad208 100644
 --- a/internal/gui/app.go
 +++ b/internal/gui/app.go
-@@ -359,6 +359,9 @@ func windowsOptions() application.WindowsOptions {
+@@ -373,6 +373,9 @@ func windowsOptions() application.WindowsOptions {
  	disabled, enabled, other := webView2Args(webview2env.Args)
  	disabled = sharedFrameProcess(disabled, enabled)
  	disabled = occlusionOff(disabled, enabled)
@@ -335,7 +335,7 @@ index 60ac0f78a..e897f5bfe 100644
  	return application.WindowsOptions{
  		DisableQuitOnLastWindowClosed: true,
  		WebviewUserDataPath:           appdir.WebView(),
-@@ -570,7 +573,7 @@ func Run(version string, showMain bool, link string) error {
+@@ -585,7 +588,7 @@ func Run(version string, showMain bool, link string) error {
  	// made-again path hasn't been run in a real window there.
  	if !panelOnFirstOpen(runtime.GOOS) {
  		h.panel = h.makePanel()
@@ -345,10 +345,10 @@ index 60ac0f78a..e897f5bfe 100644
  		// so the first click finds its page drawn, not loading (panelAhead)
  		h.makePanelAhead(panelAheadAfter)
 diff --git a/internal/gui/assets/app.js b/internal/gui/assets/app.js
-index 73bb7239d..48e4b9b79 100644
+index b2a9bc51..9a8d29cf 100644
 --- a/internal/gui/assets/app.js
 +++ b/internal/gui/assets/app.js
-@@ -6308,13 +6308,22 @@ function providersWhileFetching() {
+@@ -6332,13 +6332,22 @@ function providersWhileFetching() {
      if (!(view === "providers" || rtView(view) || providersPage(view)) || editing !== null || adding || document.hidden) return;
      let next;
      try { next = await api("providers"); } catch { providersWhileFetching(); return; }
@@ -374,7 +374,7 @@ index 73bb7239d..48e4b9b79 100644
    }, 2500);
  }
  
-@@ -7242,7 +7251,7 @@ function renderArchive() {
+@@ -7266,7 +7275,7 @@ function renderArchive() {
        archiveSaving = true;
        renderArchive();
        api("settings/archive", { on: !providers.gateway.archive?.on })
@@ -383,7 +383,28 @@ index 73bb7239d..48e4b9b79 100644
          .catch(statusTErr)
          .finally(() => { archiveSaving = false; renderArchive(); });
      };
-@@ -15865,6 +15874,17 @@ let quotasSentAt = 0;
+@@ -12892,9 +12901,9 @@ async function startSignIn(agent, risky, site, o = {}) {
+     // a page on another computer than magpie: Claude's code page, which
+     // that computer can show (YaCo on Discord); ChatGPT's is the device
+     // page there already (codexWay), and no other has two links
+-    else if (remotePage && agent === "claude") body.away = true;
++    else if ((remotePage || window.bootPrefs?.cloudMode) && agent === "claude") body.away = true;
+     signing = { ...(await api("signin", body)), ...keep };
+-    if (web && signing.url && !signing.linkOnly) signInPage(signing.url);
++    if ((web || window.bootPrefs?.cloudMode) && signing.url && !signing.linkOnly) signInPage(signing.url);
+     renderProviders();
+     copyCodeOnce();
+     followSignIn(signing.id);
+@@ -12995,7 +13004,7 @@ async function startPluginSignIn(sub, method, inputs = {}, o = {}) {
+     if (o.proxy != null) body.proxy = o.proxy;
+     signing = { ...(await api("plugin-signin", body)), ...keep };
+     // opened: the plugin's own CLI opened the page already (Grok Build's)
+-    if (web && signing.url && !signing.opened && !signing.linkOnly) signInPage(signing.url);
++    if ((web || window.bootPrefs?.cloudMode) && signing.url && !signing.opened && !signing.linkOnly) signInPage(signing.url);
+     renderProviders();
+     copyCodeOnce();
+     followSignIn(signing.id);
+@@ -15914,6 +15923,17 @@ let quotasSentAt = 0;
  let quotasReading = false;
  let quotaRefreshVersion = 0;
  const quotaRefreshVersions = new Map();
@@ -401,7 +422,7 @@ index 73bb7239d..48e4b9b79 100644
  function loadQuotas(asked, again) {
    const r = (a) => (a === "all" ? 2 : +!!a);
    if (quotasLoading && r(asked) <= r(quotasLoading.asked)) return quotasLoading;
-@@ -15888,9 +15908,11 @@ function loadQuotas(asked, again) {
+@@ -15937,9 +15957,11 @@ function loadQuotas(asked, again) {
        // Whole-page reads are serialized; no older one still needs these
        // markers. A card reply must not retire them while a GET is pending.
        for (const [key, version] of quotaRefreshVersions) if (version <= began) quotaRefreshVersions.delete(key);
@@ -415,7 +436,7 @@ index 73bb7239d..48e4b9b79 100644
      }, () => { quotas = quotas || []; quotasKept = reading = false; })
      .finally(() => {
        if (quotasLoading === p) quotasLoading = null;
-@@ -15938,7 +15960,7 @@ let quotaHistSeq = 0, quotaHistV = 0;
+@@ -15987,7 +16009,7 @@ let quotaHistSeq = 0, quotaHistV = 0;
  function loadQuotaHist() {
    const seq = ++quotaHistSeq;
    return api("usage/quotas/history?days=45").then((h) => {
@@ -424,7 +445,7 @@ index 73bb7239d..48e4b9b79 100644
      quotaHist = h; quotaHistV++;
      if (quotas) renderQuotas(true);
    }, () => {});
-@@ -23126,6 +23148,19 @@ function renderSideGw(g) {
+@@ -23092,6 +23114,19 @@ function renderSideGw(g) {
    if (!b) return;
    if (g) sideGwAt = g;
    g = sideGwAt;
@@ -444,7 +465,7 @@ index 73bb7239d..48e4b9b79 100644
    b.hidden = !g?.url;
    if (b.hidden) return;
    // a page other machines open (magpie web) says where they reach it,
-@@ -23143,7 +23178,15 @@ function renderSideGw(g) {
+@@ -23109,7 +23144,15 @@ function renderSideGw(g) {
    b.title = (g.running ? t("Gateway") + " " + url : url) + (web || url == g.url ? "" : " · " + g.url);
  }
  if (mode === "window") {
@@ -462,10 +483,10 @@ index 73bb7239d..48e4b9b79 100644
    tabletQuery.addEventListener?.("change", layoutNav);
    layoutNav();
 diff --git a/internal/gui/assets/i18n.js b/internal/gui/assets/i18n.js
-index b1902138e..1545e8132 100644
+index a449782b..52e0c66a 100644
 --- a/internal/gui/assets/i18n.js
 +++ b/internal/gui/assets/i18n.js
-@@ -505,6 +505,44 @@ const I18N = {
+@@ -514,6 +514,44 @@ const I18N = {
      "Browser access": "浏览器访问",
      "Open magpie in a browser": "在浏览器中打开 magpie",
      "Another magpie": "另一个 magpie",
@@ -510,7 +531,7 @@ index b1902138e..1545e8132 100644
      "Type the other magpie’s address": "请输入另一个 magpie 的地址",
      "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "请输入那个 magpie 的密钥：它打印的链接里的 k=，或它的 MAGPIE_WEB_KEY",
      "Passkeys": "通行密钥",
-@@ -7469,6 +7507,20 @@ const I18N = {
+@@ -7591,6 +7629,20 @@ const I18N = {
      "Browser access": "瀏覽器存取",
      "Open magpie in a browser": "在瀏覽器中開啟 magpie",
      "Another magpie": "另一個 magpie",
@@ -532,10 +553,10 @@ index b1902138e..1545e8132 100644
      "Type that magpie’s key: the k= in the link it printed, or its MAGPIE_WEB_KEY": "請輸入那個 magpie 的金鑰：它印出的連結中的 k=，或它的 MAGPIE_WEB_KEY",
      "Passkeys": "通行金鑰",
 diff --git a/internal/gui/assets/index.html b/internal/gui/assets/index.html
-index b41d0661c..891dc1e15 100644
+index 62afe99f..1118dbb7 100644
 --- a/internal/gui/assets/index.html
 +++ b/internal/gui/assets/index.html
-@@ -512,6 +512,8 @@
+@@ -514,6 +514,8 @@
      </details>
    </section>
    <section class="set-page" id="setPage-network" role="tabpanel" aria-labelledby="setTab-network">
@@ -545,7 +566,7 @@ index b41d0661c..891dc1e15 100644
        <div class="row pref">
          <div class="who"><div class="name" data-t>Proxy</div><div class="sub" id="proxySub"></div></div>
 diff --git a/internal/gui/assets/plugins/gateway/settings.js b/internal/gui/assets/plugins/gateway/settings.js
-index 5f296314e..7e975ed07 100644
+index f32eda8a..2ea8e840 100644
 --- a/internal/gui/assets/plugins/gateway/settings.js
 +++ b/internal/gui/assets/plugins/gateway/settings.js
 @@ -211,6 +211,7 @@ function corsSays(m) {
@@ -754,10 +775,10 @@ index 5f296314e..7e975ed07 100644
 +  );
 +}
 diff --git a/internal/gui/assets/plugins/usage/page.js b/internal/gui/assets/plugins/usage/page.js
-index 193290fc4..5ea7c7938 100644
+index 0082b88d..6f5cc198 100644
 --- a/internal/gui/assets/plugins/usage/page.js
 +++ b/internal/gui/assets/plugins/usage/page.js
-@@ -6951,10 +6951,15 @@ function refreshUsage(now = false) {
+@@ -6969,10 +6969,15 @@ function refreshUsage(now = false) {
            const u = await readOnce("usage?period=" + encodeURIComponent(p) + usageViaQ() + usageZoneQ());
            if (read === usageRead && view === "usage" && usageTab === "usage" && p === period && v === usageVia) {
              usageFor = k;
@@ -776,7 +797,7 @@ index 193290fc4..5ea7c7938 100644
          }
          await q;
 diff --git a/internal/gui/backend.go b/internal/gui/backend.go
-index 07a6ad642..14cfe3318 100644
+index 07a6ad64..14cfe331 100644
 --- a/internal/gui/backend.go
 +++ b/internal/gui/backend.go
 @@ -13,6 +13,8 @@ import (
@@ -815,7 +836,7 @@ index 07a6ad642..14cfe3318 100644
  		return nil
  	}
 diff --git a/internal/gui/bark_daily.go b/internal/gui/bark_daily.go
-index 6c54970f2..3382627a8 100644
+index 6c54970f..3382627a 100644
 --- a/internal/gui/bark_daily.go
 +++ b/internal/gui/bark_daily.go
 @@ -11,7 +11,9 @@ import (
@@ -878,7 +899,7 @@ index 6c54970f2..3382627a8 100644
  	}
  }
 diff --git a/internal/gui/lightweight.go b/internal/gui/lightweight.go
-index 3bd863cb1..80ea21e03 100644
+index 3bd863cb..80ea21e0 100644
 --- a/internal/gui/lightweight.go
 +++ b/internal/gui/lightweight.go
 @@ -15,6 +15,7 @@ import (
@@ -910,7 +931,7 @@ index 3bd863cb1..80ea21e03 100644
  		h.winMu.Lock()
  		application.InvokeSync(func() {
 diff --git a/internal/gui/lightweight_rule.go b/internal/gui/lightweight_rule.go
-index 1aca390ca..0cb840302 100644
+index 1aca390c..0cb84030 100644
 --- a/internal/gui/lightweight_rule.go
 +++ b/internal/gui/lightweight_rule.go
 @@ -20,6 +20,18 @@ const (
@@ -933,7 +954,7 @@ index 1aca390ca..0cb840302 100644
  // found it closed before this one. It says that count now and whether the
  // window's webview is to go. With the mode off, or the window shown, the
 diff --git a/internal/gui/mainwindow.go b/internal/gui/mainwindow.go
-index 62629a718..6bb961929 100644
+index 62629a71..6bb96192 100644
 --- a/internal/gui/mainwindow.go
 +++ b/internal/gui/mainwindow.go
 @@ -87,6 +87,9 @@ func (h *host) hideMain() {
@@ -947,7 +968,7 @@ index 62629a718..6bb961929 100644
  
  // leaveFullscreenThenHide takes the closed full-screen window out of full
 diff --git a/internal/gui/memtarget_windows.go b/internal/gui/memtarget_windows.go
-index 73e75912b..38c77ab83 100644
+index 73e75912..38c77ab8 100644
 --- a/internal/gui/memtarget_windows.go
 +++ b/internal/gui/memtarget_windows.go
 @@ -6,7 +6,9 @@ import (
@@ -1068,10 +1089,10 @@ index 73e75912b..38c77ab83 100644
  
  // WebView2's COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL values.
 diff --git a/internal/gui/sessions.go b/internal/gui/sessions.go
-index b416a4a02..05019d604 100644
+index 326425eb..a2202c16 100644
 --- a/internal/gui/sessions.go
 +++ b/internal/gui/sessions.go
-@@ -1145,6 +1145,11 @@ func warmStart() {
+@@ -1079,6 +1079,11 @@ func warmStart() {
  // Turned on later, a page's first ask reads what it needs.
  func warmSteps() []func() {
  	sess, use := pageShown("sessions"), pageShown("usage")
@@ -1083,7 +1104,7 @@ index b416a4a02..05019d604 100644
  	var steps []func()
  	if sess || use {
  		steps = append(steps, func() { warmStats(0, 30) })
-@@ -1152,7 +1157,7 @@ func warmSteps() []func() {
+@@ -1086,7 +1091,7 @@ func warmSteps() []func() {
  	if use {
  		steps = append(steps, func() { underTightGC(func() { usage.QueryPage(usage.All, usage.Filter{}, 0, 50) }) })
  	}
@@ -1093,7 +1114,7 @@ index b416a4a02..05019d604 100644
  			if slices.ContainsFunc(statsFor(0).Keys, func(k string) bool { return strings.HasPrefix(k, "codex:") }) {
  				underTightGC(warmCodexEffort)
 diff --git a/internal/gui/update.go b/internal/gui/update.go
-index bde526258..7f9aea917 100644
+index bde52625..7f9aea91 100644
 --- a/internal/gui/update.go
 +++ b/internal/gui/update.go
 @@ -239,6 +239,10 @@ func updateDue(s settings.Settings, last, now time.Time) bool {
@@ -1119,7 +1140,7 @@ index bde526258..7f9aea917 100644
  	// for to end (inUseAt); open: a dialog is open
  	mux.HandleFunc("POST /api/update/using", func(rw http.ResponseWriter, r *http.Request) {
 diff --git a/internal/gui/webview2.go b/internal/gui/webview2.go
-index 7374818b3..565c75cf9 100644
+index 7374818b..565c75cf 100644
 --- a/internal/gui/webview2.go
 +++ b/internal/gui/webview2.go
 @@ -142,6 +142,48 @@ func occlusionOff(disabled, enabled []string) []string {
@@ -1172,7 +1193,7 @@ index 7374818b3..565c75cf9 100644
  func addFeatures(have []string, list string) []string {
  	for _, f := range strings.Split(strings.Trim(list, `"`), ",") {
 diff --git a/internal/library/borrow.go b/internal/library/borrow.go
-index c1248924b..dac61af9d 100644
+index c1248924..dac61af9 100644
 --- a/internal/library/borrow.go
 +++ b/internal/library/borrow.go
 @@ -737,6 +737,9 @@ func UseRemoteLibrary(ctx context.Context, id string) (*BorrowResult, error) {
@@ -1186,7 +1207,7 @@ index c1248924b..dac61af9d 100644
  	}
  }
 diff --git a/internal/library/instructions.go b/internal/library/instructions.go
-index 1f26ea164..774662cc6 100644
+index 1f26ea16..774662cc 100644
 --- a/internal/library/instructions.go
 +++ b/internal/library/instructions.go
 @@ -1463,23 +1463,25 @@ var linkSeen struct {
@@ -1280,7 +1301,7 @@ index 1f26ea164..774662cc6 100644
  		// installed before it kept it on
  		keepBiliCompact()
 diff --git a/internal/library/project_scope.go b/internal/library/project_scope.go
-index de24492e9..88dcdd802 100644
+index de24492e..88dcdd80 100644
 --- a/internal/library/project_scope.go
 +++ b/internal/library/project_scope.go
 @@ -633,7 +633,14 @@ func keepProjectTrees() {
@@ -1300,7 +1321,7 @@ index de24492e9..88dcdd802 100644
  	}
  	if _, err := change(func(l *Library) error { l.bg = true; return nil }); err != nil {
 diff --git a/internal/library/subagent_file.go b/internal/library/subagent_file.go
-index 4440369b2..f1e22679d 100644
+index 4440369b..f1e22679 100644
 --- a/internal/library/subagent_file.go
 +++ b/internal/library/subagent_file.go
 @@ -284,20 +284,22 @@ var subagentFilesTried struct {
@@ -1337,7 +1358,7 @@ index 4440369b2..f1e22679d 100644
  	changed := false
  	for f, h := range edited {
 diff --git a/internal/library/wsl_asleep.go b/internal/library/wsl_asleep.go
-index b65dc5390..9440508dd 100644
+index b65dc539..9440508d 100644
 --- a/internal/library/wsl_asleep.go
 +++ b/internal/library/wsl_asleep.go
 @@ -218,6 +218,10 @@ func Woken() (*Result, error) {
@@ -1363,20 +1384,20 @@ index b65dc5390..9440508dd 100644
  		log.Println("library: a WSL distro that started:", err)
  		return
 diff --git a/internal/plugin/host.go b/internal/plugin/host.go
-index 7d155c0c5..bff794c5e 100644
+index 14f047f9..341a5122 100644
 --- a/internal/plugin/host.go
 +++ b/internal/plugin/host.go
-@@ -1139,6 +1139,9 @@ func Running() bool {
+@@ -1141,6 +1141,9 @@ func Running() bool {
  // too, so one started before the gateway moved (hostAddr) is started
  // again with the address the page's service needs.
  func Warm(ctx context.Context) error {
 +	if DisableHost.Load() {
 +		return nil
 +	}
- 	if !Running() && !HasBun() {
- 		return nil
- 	}
-@@ -1377,7 +1380,15 @@ func staleStop() {
+ 	if !Running() {
+ 		if bunOutgrown() {
+ 			// all of the download, as long as ctx lets it, not the
+@@ -1388,7 +1391,15 @@ func staleStop() {
  	hostMu.Unlock()
  }
  
@@ -1392,7 +1413,7 @@ index 7d155c0c5..bff794c5e 100644
  	bun, err := hostBun(ctx)
  	if err != nil {
  		return nil, err
-@@ -1626,7 +1637,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
+@@ -1638,7 +1649,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
  // service's port: a plugin that waits for its port then holds the
  // command up, and goes on trying it in the background, to take it from
  // the app's host when that restarts (#5187).
@@ -1402,10 +1423,10 @@ index 7d155c0c5..bff794c5e 100644
  var noPageServices atomic.Bool
  
 diff --git a/internal/plugin/providers.go b/internal/plugin/providers.go
-index f80f060d1..bec57effb 100644
+index 2e786ead..ea3c79b8 100644
 --- a/internal/plugin/providers.go
 +++ b/internal/plugin/providers.go
-@@ -903,7 +903,7 @@ func refreshProvidersInBackground(ctx context.Context, epoch uint64) {
+@@ -932,7 +932,7 @@ func refreshProvidersInBackground(ctx context.Context, epoch uint64) {
  			provWaiting = false
  			provMu.Unlock()
  		}
@@ -1414,7 +1435,7 @@ index f80f060d1..bec57effb 100644
  			refreshProvidersWithRetry(ctx, epoch)
  		}
  		provMu.Lock()
-@@ -1238,7 +1238,12 @@ var refreshing sync.WaitGroup
+@@ -1287,7 +1287,12 @@ var refreshing sync.WaitGroup
  // running as it exited, its call to a browser-backed plugin's models still
  // pending: that orphan opened the same Chrome profiles as the gateway's
  // host, and Chrome refused them (#7146). It gives what was set before.
@@ -1428,7 +1449,7 @@ index f80f060d1..bec57effb 100644
  
  var noBackgroundList atomic.Bool
  
-@@ -1417,7 +1422,7 @@ func Cached() []Provider {
+@@ -1466,7 +1471,7 @@ func Cached() []Provider {
  		// Whether one is already in flight is read and set under one lock,
  		// so two callers asking at once start one refresh, not two.
  		provMu.Lock()
@@ -1438,10 +1459,10 @@ index f80f060d1..bec57effb 100644
  		if start {
  			ctx, provCancel = context.WithCancel(context.Background())
 diff --git a/internal/provider/group.go b/internal/provider/group.go
-index 54920fdfc..dee14e4fe 100644
+index 09d5e062..5856b339 100644
 --- a/internal/provider/group.go
 +++ b/internal/provider/group.go
-@@ -2441,6 +2441,9 @@ func Unticked(id string) (Provider, string, bool) {
+@@ -2414,6 +2414,9 @@ func Unticked(id string) (Provider, string, bool) {
  // levels (Group.Levels) offers those, and so does a group in it for its
  // models. Held while a request holds the catalog (heldFrom).
  func groupEntries(entries []Entry) []Entry {
@@ -1452,10 +1473,10 @@ index 54920fdfc..dee14e4fe 100644
  }
  
 diff --git a/internal/provider/models.go b/internal/provider/models.go
-index 2e7fa0cda..60d499231 100644
+index 0018724f..88060c2a 100644
 --- a/internal/provider/models.go
 +++ b/internal/provider/models.go
-@@ -821,6 +821,9 @@ var newSoonEvery = 15 * time.Second
+@@ -813,6 +813,9 @@ var newSoonEvery = 15 * time.Second
  // account's fallback list until the Providers page was opened). It does
  // nothing while one runs or within newSoonEvery of the last.
  func FetchNewSoon(timeout time.Duration) {
@@ -1465,7 +1486,7 @@ index 2e7fa0cda..60d499231 100644
  	now := time.Now().UnixNano()
  	if now-newSoonAt.Load() < int64(newSoonEvery) || !fetchingNew.CompareAndSwap(false, true) {
  		return
-@@ -840,6 +843,9 @@ func FetchNewSoon(timeout time.Duration) {
+@@ -832,6 +835,9 @@ func FetchNewSoon(timeout time.Duration) {
  // (#541: ten seconds and more of placeholders, an account at a time and
  // behind start-up's own run). FetchingNew says when it is done.
  func FetchNewBehind(timeout time.Duration) {
@@ -1475,7 +1496,7 @@ index 2e7fa0cda..60d499231 100644
  	if !fetchingNew.CompareAndSwap(false, true) {
  		return
  	}
-@@ -909,6 +915,9 @@ func FetchNew(timeout time.Duration) (missing bool) { return fetchNew(timeout, f
+@@ -901,6 +907,9 @@ func FetchNew(timeout time.Duration) (missing bool) { return fetchNew(timeout, f
  // fetchNew is FetchNew; patient for a page's background ask, which leaves
  // an account that keeps failing longer (newFetchWait).
  func fetchNew(timeout time.Duration, patient bool) (missing bool) {
@@ -1485,7 +1506,7 @@ index 2e7fa0cda..60d499231 100644
  	newRunning.Add(1)
  	defer newRunning.Add(-1)
  	newFetches.Lock()
-@@ -5079,6 +5088,9 @@ func listedNames() listedModelNames {
+@@ -5478,6 +5487,9 @@ func listedNames() listedModelNames {
  
  // providerEntries is the catalog without its groups.
  func providerEntries() []Entry {
@@ -1496,10 +1517,10 @@ index 2e7fa0cda..60d499231 100644
  }
  
 diff --git a/internal/provider/provider.go b/internal/provider/provider.go
-index acf8ed3fd..e95ffc0e8 100644
+index 23b1c516..96d1e815 100644
 --- a/internal/provider/provider.go
 +++ b/internal/provider/provider.go
-@@ -1477,6 +1477,9 @@ var AllBuiltAt atomic.Int64
+@@ -1529,6 +1529,9 @@ var AllBuiltAt atomic.Int64
  func allProviders() []Provider {
  	AllBuilt.Add(1)
  	AllBuiltAt.Store(time.Now().UnixNano())

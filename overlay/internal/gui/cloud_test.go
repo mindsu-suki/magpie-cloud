@@ -711,3 +711,291 @@ func TestCloudWarmStepsSkipsLocalUsage(t *testing.T) {
 		t.Fatalf("CloudOnly with sessions+usage shown must keep only warmStats (1 step), got %d", len(steps))
 	}
 }
+
+func TestCloudPluginPagesAndSignInUnified(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	tok := "0123456789abcdef0123456789abcdef"
+	var seen []string
+	var lastQuery, lastBody string
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		lastQuery = r.URL.RawQuery
+		b, _ := io.ReadAll(r.Body)
+		lastBody = string(b)
+
+		if r.URL.Path == "/api/hello" {
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "wk-plug", Path: "/"})
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		if r.URL.Path == pluginPagePrefix+tok+"/index.html" {
+			w.Header().Add("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'")
+			w.Header().Add("Content-Security-Policy", "frame-ancestors 'self'")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<!doctype html><title>cloud-plugin</title>"))
+			return
+		}
+		if r.URL.Path == pluginPagePrefix+tok+"/"+pageServicePath+"redir" {
+			w.Header().Set("Location", "./next")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		if r.URL.Path == pluginPagePrefix+tok+"/"+pageServicePath+"api" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"echo":` + lastBody + `}`))
+			return
+		}
+		if r.URL.Path == pluginPagePrefix+tok+"/missing.js" {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html>404</html>"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/plugin-pages":
+			_, _ = w.Write([]byte(`[{"key":"plugin-wb","title":"WorkBuddy Plus"}]`))
+		case "/api/plugin-panels":
+			_, _ = w.Write([]byte(`[{"key":"panel-1"}]`))
+		case "/api/plugin-pages/read", "/api/plugin-pages/options", "/api/plugin-pages/framed",
+			"/api/plugin-pages/arrange", "/api/plugin-pages/fold",
+			"/api/plugin-signin/prompt", "/api/plugin-signin", "/api/signin",
+			"/api/settings/plugin-option":
+			_, _ = w.Write([]byte(`{"cloud":true,"path":"` + r.URL.Path + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	})
+	h := noFramedAPI(cloudProxy(local))
+
+	// 1. Unconfigured: plugin-pages/panels return 200 [], asset returns 404, plugin-signin returns 428.
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+	_ = cloudmode.Save(cloudmode.Config{})
+	for _, p := range []string{"/api/plugin-pages", "/api/plugin-panels"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+			t.Fatalf("unconfigured %s expected 200 [], got %d %q", p, rec.Code, rec.Body.String())
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pluginPagePrefix+tok+"/index.html", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unconfigured plugin asset expected 404, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/plugin-signin", bytes.NewBufferString(`{}`)))
+	if rec.Code != http.StatusPreconditionRequired {
+		t.Fatalf("unconfigured plugin-signin expected 428, got %d", rec.Code)
+	}
+
+	// 2. Configured without WebKey: plugin-pages/panels still return 200 [], asset returns 404, plugin-signin returns 501.
+	if err := cloudmode.Save(cloudmode.Config{URL: cloudSrv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	for _, p := range []string{"/api/plugin-pages", "/api/plugin-panels"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+			t.Fatalf("no-webkey %s expected 200 [], got %d %q", p, rec.Code, rec.Body.String())
+		}
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pluginPagePrefix+tok+"/index.html", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("no-webkey plugin asset expected 404, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/plugin-signin", bytes.NewBufferString(`{}`)))
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("no-webkey plugin-signin expected 501, got %d", rec.Code)
+	}
+
+	// 3. Configured with WebKey: all plugin pages, panels, assets, services, and sign-in routes go to cloud web.
+	if err := cloudmode.Save(cloudmode.Config{URL: cloudSrv.URL, AdminKey: "sk-admin", WebKey: "wk-plug"}); err != nil {
+		t.Fatalf("Save with WebKey: %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/plugin-pages", ""},
+		{http.MethodGet, "/api/plugin-panels", ""},
+		{http.MethodPost, "/api/plugin-pages/read", `{}`},
+		{http.MethodPost, "/api/plugin-pages/options", `{}`},
+		{http.MethodPost, "/api/plugin-pages/framed", `{}`},
+		{http.MethodPost, "/api/plugin-pages/arrange", `{"order":[]}`},
+		{http.MethodPost, "/api/plugin-pages/fold", `{"folded":false}`},
+		{http.MethodPost, "/api/plugin-signin/prompt", `{}`},
+		{http.MethodPost, "/api/plugin-signin", `{}`},
+		{http.MethodPost, "/api/signin", `{"agent":"claude"}`},
+		{http.MethodPost, "/api/settings/plugin-option", `{}`},
+	} {
+		rec := httptest.NewRecorder()
+		var body io.Reader
+		if tc.body != "" {
+			body = bytes.NewBufferString(tc.body)
+		}
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s expected 200, got %d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Plugin HTML asset forwards _o and preserves multiple CSP & security headers.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pluginPagePrefix+tok+"/index.html?_o=http://wails.localhost", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "cloud-plugin") {
+		t.Fatalf("plugin html asset failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(lastQuery, "_o=http") {
+		t.Fatalf("expected _o query forwarded, got %q", lastQuery)
+	}
+	if len(rec.Header().Values("Content-Security-Policy")) != 2 {
+		t.Fatalf("expected 2 CSP headers preserved, got %v", rec.Header().Values("Content-Security-Policy"))
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected security headers preserved, got xcto=%q rp=%q", rec.Header().Get("X-Content-Type-Options"), rec.Header().Get("Referrer-Policy"))
+	}
+
+	// Plugin HTML 404 is NOT rewritten to cloud_web_proxy_404 JSON.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pluginPagePrefix+tok+"/missing.js", nil))
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "cloud_web_proxy_404") {
+		t.Fatalf("plugin 404 must stay 404, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Plugin service redirect is preserved without following.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pluginPagePrefix+tok+"/"+pageServicePath+"redir", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "./next" {
+		t.Fatalf("service redirect failed: code=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Security check with noFramedAPI: /api/* from sandboxed iframe is blocked, /_magpie/plugin/* service POST is allowed.
+	for _, hdr := range [][2]string{{"Origin", "null"}, {"Sec-Fetch-Dest", "iframe"}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/usage", nil)
+		req.Header.Set(hdr[0], hdr[1])
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected /api/usage with %s: %s blocked (403), got %d", hdr[0], hdr[1], rec.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, pluginPagePrefix+tok+"/"+pageServicePath+"api", bytes.NewBufferString(`{"a":1}`))
+	req.Header.Set("Origin", "null")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"echo":{"a":1}`) {
+		t.Fatalf("service POST with Origin: null failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(seen) == 0 {
+		t.Fatal("expected cloud server requests")
+	}
+}
+
+func TestCloudUsagePreferWebAndGatewayQueryStrip(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	var gwHits atomic.Int32
+	var gwLastPath, gwLastQuery string
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gwHits.Add(1)
+		gwLastPath = r.URL.Path
+		gwLastQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"source":"gw"}`))
+	}))
+	defer gwSrv.Close()
+
+	var webLastPath, webLastQuery string
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/hello" {
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "wk-use", Path: "/"})
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		webLastPath = r.URL.Path
+		webLastQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"source":"web"}`))
+	}))
+	defer webSrv.Close()
+
+	h := cloudProxy(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+
+	// 1. With WebKey: all usage/requests/quotas endpoints hit cloud web with tz & via intact.
+	if err := cloudmode.Save(cloudmode.Config{URL: gwSrv.URL, AdminKey: "sk-admin", WebURL: webSrv.URL, WebKey: "wk-use"}); err != nil {
+		t.Fatalf("Save with WebKey: %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+
+	for _, tc := range []struct {
+		method, path, wantQuery string
+	}{
+		{http.MethodGet, "/api/usage?period=today&via=all&tz=Asia%2FShanghai", "period=today&via=all&tz=Asia%2FShanghai"},
+		{http.MethodGet, "/api/usage/requests?period=today&tz=Asia%2FShanghai&offset=0&limit=50", "period=today&tz=Asia%2FShanghai&offset=0&limit=50"},
+		{http.MethodGet, "/api/usage/quotas", ""},
+		{http.MethodPost, "/api/usage/quotas/refresh", ""},
+		{http.MethodGet, "/api/usage/quotas/history?days=45", "days=45"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		wantPath := strings.Split(tc.path, "?")[0]
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"source":"web"`) {
+			t.Fatalf("with WebKey %s %s expected web 200, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if webLastPath != wantPath || webLastQuery != tc.wantQuery {
+			t.Fatalf("with WebKey %s got %s?%s, want %s?%s", tc.path, webLastPath, webLastQuery, wantPath, tc.wantQuery)
+		}
+	}
+	if gwHits.Load() != 0 {
+		t.Fatalf("expected 0 gateway hits when WebKey is set, got %d", gwHits.Load())
+	}
+
+	// 2. Without WebKey: usage/requests fall back to gateway with unsupported query params stripped.
+	if err := cloudmode.Save(cloudmode.Config{URL: gwSrv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save without WebKey: %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/usage?period=today&via=all&tz=Asia%2FShanghai", nil))
+	if rec.Code != http.StatusOK || gwLastPath != "/v1/magpie/usage" || gwLastQuery != "period=today" {
+		t.Fatalf("gateway /api/usage failed: code=%d got %s?%s", rec.Code, gwLastPath, gwLastQuery)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/usage/requests?period=today&tz=Asia%2FShanghai&offset=0&limit=50", nil))
+	if rec.Code != http.StatusOK || gwLastPath != "/v1/magpie/usage/requests" {
+		t.Fatalf("gateway /api/usage/requests failed: code=%d path=%s query=%s", rec.Code, gwLastPath, gwLastQuery)
+	}
+	if strings.Contains(gwLastQuery, "tz=") || !strings.Contains(gwLastQuery, "period=today") || !strings.Contains(gwLastQuery, "offset=0") || !strings.Contains(gwLastQuery, "limit=50") {
+		t.Fatalf("gateway /api/usage/requests query strip mismatch: %q", gwLastQuery)
+	}
+}

@@ -716,15 +716,20 @@ func (s *cloudProxyState) webCookies(ctx context.Context, baseURL, basicUser, ba
 }
 
 type cloudRoute struct {
-	target       string
-	unwrapData   bool
-	cacheTTL     time.Duration
-	isWrite      bool
-	syncAfter    bool
-	rewriteGW    bool
-	webOnly      bool
-	icon404      bool
-	mergeLibrary bool
+	target            string
+	unwrapData        bool
+	cacheTTL          time.Duration
+	isWrite           bool
+	syncAfter         bool
+	rewriteGW         bool
+	webOnly           bool
+	preferWeb         bool
+	stripQuery        []string
+	pluginAsset       bool
+	emptyListFallback bool
+	localPageImage    bool
+	icon404           bool
+	mergeLibrary      bool
 }
 
 // isCloudLibrarySubroute reports whether path under /api/library/ belongs to
@@ -771,6 +776,9 @@ var cloudLibraryFields = []string{
 }
 
 func matchCloudRoute(method, path string) (cloudRoute, bool) {
+	if strings.HasPrefix(path, pluginPagePrefix) {
+		return cloudRoute{webOnly: true, pluginAsset: true}, true
+	}
 	if !strings.HasPrefix(path, "/api/") {
 		return cloudRoute{}, false
 	}
@@ -787,6 +795,17 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	case path == "/api/sessions" || strings.HasPrefix(path, "/api/sessions/"):
 		// Local agent session transcripts live on this computer.
 		return cloudRoute{}, false
+	case path == "/api/plugin-pages/image" && method == http.MethodPost:
+		// Copy/save PNGs drawn by cloud plugin pages on this computer.
+		return cloudRoute{localPageImage: true}, true
+	case (path == "/api/plugin-pages" || path == "/api/plugin-panels") && method == http.MethodGet:
+		return cloudRoute{webOnly: true, emptyListFallback: true}, true
+	case strings.HasPrefix(path, "/api/plugin-pages/"):
+		return cloudRoute{webOnly: true}, true
+	case path == "/api/plugin-signin" || strings.HasPrefix(path, "/api/plugin-signin/"):
+		return cloudRoute{webOnly: true, syncAfter: method == http.MethodPost}, true
+	case path == "/api/settings/plugin-option" || path == "/api/settings/plugin-wallet" || path == "/api/settings/plugin-checkin":
+		return cloudRoute{webOnly: true, syncAfter: method == http.MethodPost}, true
 	case path == "/api/library" && method == http.MethodGet:
 		// Merge cloud Instructions, MCP, and Skills onto local Library view.
 		return cloudRoute{webOnly: true, mergeLibrary: true, cacheTTL: cloudLibraryTTL}, true
@@ -842,11 +861,13 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 		return cloudRoute{target: "/v1/magpie/admin" + strings.TrimPrefix(path, "/api"), isWrite: true, syncAfter: true}, true
 	case path == "/api/login/usage" || strings.HasPrefix(path, "/api/login/"):
 		return cloudRoute{target: "/v1/magpie/admin" + strings.TrimPrefix(path, "/api"), isWrite: method == http.MethodPost, syncAfter: method == http.MethodPost}, true
-	case path == "/api/signin" || strings.HasPrefix(path, "/api/signin/"):
+	case path == "/api/signin" && method == http.MethodPost:
+		return cloudRoute{webOnly: true, syncAfter: true}, true
+	case strings.HasPrefix(path, "/api/signin/"):
 		if path == "/api/signin/import" || path == "/api/signin/export" || path == "/api/signin/claude-token" {
 			return cloudRoute{webOnly: true}, true
 		}
-		return cloudRoute{target: "/v1/magpie/admin" + strings.TrimPrefix(path, "/api"), isWrite: method == http.MethodPost, syncAfter: method == http.MethodPost}, true
+		return cloudRoute{target: "/v1/magpie/admin" + strings.TrimPrefix(path, "/api"), preferWeb: true, isWrite: method == http.MethodPost, syncAfter: method == http.MethodPost}, true
 
 	case method == http.MethodGet && path == "/api/groups":
 		return cloudRoute{target: "/v1/magpie/admin/routing-groups", cacheTTL: 4 * time.Second}, true
@@ -864,17 +885,18 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	case path == "/api/account-groups" || strings.HasPrefix(path, "/api/account-groups/"):
 		return cloudRoute{target: "/v1/magpie/admin" + strings.TrimPrefix(path, "/api"), isWrite: method == http.MethodPost, cacheTTL: 4 * time.Second}, true
 
-	// Gateway read endpoints (work with Gateway Key alone).
+	// Usage & quotas prefer cloud magpie web when WebKey is set so held gateway
+	// keys and strict gateway query rules (#10921) never hide rows or error.
 	case method == http.MethodGet && path == "/api/usage":
-		return cloudRoute{target: "/v1/magpie/usage", cacheTTL: 8 * time.Second}, true
+		return cloudRoute{target: "/v1/magpie/usage", preferWeb: true, cacheTTL: 3 * time.Second, stripQuery: []string{"tz", "via"}}, true
 	case method == http.MethodGet && path == "/api/usage/requests":
-		return cloudRoute{target: "/v1/magpie/usage/requests", cacheTTL: 4 * time.Second}, true
+		return cloudRoute{target: "/v1/magpie/usage/requests", preferWeb: true, cacheTTL: 2 * time.Second, stripQuery: []string{"tz"}}, true
 	case method == http.MethodGet && path == "/api/usage/quotas":
-		return cloudRoute{target: "/v1/magpie/quotas/cards", unwrapData: true, cacheTTL: 10 * time.Second}, true
+		return cloudRoute{target: "/v1/magpie/quotas/cards", preferWeb: true, unwrapData: true, cacheTTL: 10 * time.Second}, true
 	case method == http.MethodPost && path == "/api/usage/quotas/refresh":
-		return cloudRoute{target: "/v1/magpie/quotas/refresh", unwrapData: true, isWrite: true}, true
+		return cloudRoute{target: "/v1/magpie/quotas/refresh", preferWeb: true, unwrapData: true, isWrite: true}, true
 	case method == http.MethodGet && path == "/api/usage/quotas/history":
-		return cloudRoute{target: "/v1/magpie/quotas/history", unwrapData: true, cacheTTL: 30 * time.Second}, true
+		return cloudRoute{target: "/v1/magpie/quotas/history", preferWeb: true, unwrapData: true, cacheTTL: 30 * time.Second}, true
 
 	// Uploaded custom icons: use WebKey if available, else 404 so UI falls back gracefully.
 	case method == http.MethodGet && strings.HasPrefix(path, "/api/icons/"):
@@ -890,7 +912,7 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	case strings.HasPrefix(path, "/api/archive"):
 		return cloudRoute{webOnly: true}, true
 	case strings.HasPrefix(path, "/api/plugins"):
-		return cloudRoute{webOnly: true}, true
+		return cloudRoute{webOnly: true, syncAfter: method == http.MethodPost}, true
 	case strings.HasPrefix(path, "/api/memory"):
 		return cloudRoute{webOnly: true}, true
 	case strings.HasPrefix(path, "/api/masking"):
@@ -917,11 +939,43 @@ func cloudReleaseMemorySoon() {
 	go debug.FreeOSMemory()
 }
 
-// cloudProxy intercepts cloud-managed /api/* routes before they touch local
-// handlers. In this cloud-only build, unconfigured instances return a clear
-// JSON error rather than falling back to local data.
+func filterRawQuery(raw string, strip []string) string {
+	if raw == "" || len(strip) == 0 {
+		return raw
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return raw
+	}
+	changed := false
+	for _, k := range strip {
+		if q.Has(k) {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return q.Encode()
+}
+
+func writeEmptyJSONList(rw http.ResponseWriter) {
+	rw.Header().Set("Content-Type", "application/json")
+	rw.WriteHeader(http.StatusOK)
+	_, _ = rw.Write([]byte("[]"))
+}
+
+// cloudProxy intercepts cloud-managed /api/* and /_magpie/plugin/* routes
+// before they touch local handlers. In this cloud-only build, unconfigured
+// instances return a clear JSON error rather than falling back to local data.
 func cloudProxy(next http.Handler) http.Handler {
 	client := cloudmode.HTTPClient(45 * time.Second)
+	assetClient := &http.Client{
+		Timeout:       0,
+		Transport:     cloudmode.Transport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if !CloudOnly {
 			next.ServeHTTP(rw, r)
@@ -938,9 +992,17 @@ func cloudProxy(next http.Handler) http.Handler {
 			}
 			return
 		}
+		if rt.localPageImage {
+			shareImage(rw, r, false)
+			return
+		}
 		cfg := cloudmode.Load()
 		if !cfg.Configured() {
-			if rt.icon404 {
+			if rt.emptyListFallback {
+				writeEmptyJSONList(rw)
+				return
+			}
+			if rt.icon404 || rt.pluginAsset {
 				http.NotFound(rw, r)
 				return
 			}
@@ -953,10 +1015,10 @@ func cloudProxy(next http.Handler) http.Handler {
 			return
 		}
 
-		// If the user configured MAGPIE_WEB_KEY, prefer proxying webOnly routes
-		// straight to cloud `magpie web` with the sign-in cookie (and no Origin /
-		// Sec-Fetch-* headers so webOwnPage passes cleanly).
-		if rt.webOnly {
+		// If the user configured MAGPIE_WEB_KEY, proxy webOnly and preferWeb
+		// routes straight to cloud `magpie web` with the sign-in cookie (and no
+		// Origin / Sec-Fetch-* headers so webOwnPage passes cleanly).
+		if rt.webOnly || (rt.preferWeb && cfg.WebKey != "") {
 			if cfg.WebKey == "" {
 				// Without MAGPIE_WEB_KEY, GET /api/library falls back cleanly to
 				// the local Library (which already holds borrowed cloud Skills &
@@ -965,7 +1027,11 @@ func cloudProxy(next http.Handler) http.Handler {
 					next.ServeHTTP(rw, r)
 					return
 				}
-				if rt.icon404 {
+				if rt.emptyListFallback {
+					writeEmptyJSONList(rw)
+					return
+				}
+				if rt.icon404 || rt.pluginAsset {
 					http.NotFound(rw, r)
 					return
 				}
@@ -985,11 +1051,16 @@ func cloudProxy(next http.Handler) http.Handler {
 				proxyCachedCloudWeb(rw, r, client, cfg, rt)
 				return
 			}
-			proxyToCloudWeb(rw, r, client, cfg)
+			useClient := client
+			if rt.pluginAsset {
+				useClient = assetClient
+			}
+			proxyToCloudWeb(rw, r, useClient, cfg, rt)
 			return
 		}
 
-		cacheKey := r.Method + " " + rt.target + "?" + r.URL.RawQuery
+		rawQuery := filterRawQuery(r.URL.RawQuery, rt.stripQuery)
+		cacheKey := r.Method + " " + rt.target + "?" + rawQuery
 		if r.Method == http.MethodGet && rt.cacheTTL > 0 {
 			if e, hit := cloudState.getCached(cacheKey); hit {
 				writeCachedEntry(rw, r, e)
@@ -1003,8 +1074,8 @@ func cloudProxy(next http.Handler) http.Handler {
 				} else {
 					startGen := cloudState.gen()
 					targetURL := cfg.URL + rt.target
-					if r.URL.RawQuery != "" {
-						targetURL += "?" + r.URL.RawQuery
+					if rawQuery != "" {
+						targetURL += "?" + rawQuery
 					}
 					// Use a detached timeout so one cancelled caller doesn't abort
 					// other coalesced callers waiting on the same response.
@@ -1084,8 +1155,8 @@ func cloudProxy(next http.Handler) http.Handler {
 		}
 
 		targetURL := cfg.URL + rt.target
-		if r.URL.RawQuery != "" {
-			targetURL += "?" + r.URL.RawQuery
+		if rawQuery != "" {
+			targetURL += "?" + rawQuery
 		}
 		var reqBody []byte
 		if r.Body != nil {
@@ -1205,13 +1276,14 @@ func proxyCachedCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.C
 			}
 			defer resp.Body.Close()
 			if hasStale && resp.StatusCode == http.StatusNotModified {
+				cloudmode.SetHealth(true, "")
 				if refreshed, ok := cloudState.refreshCachedIfGen(cacheKey, startGen, rt.cacheTTL); ok {
 					return refreshed, nil
 				}
 				stale.expires = time.Now().Add(rt.cacheTTL)
 				return stale, nil
 			}
-			body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 			if err != nil {
 				return cloudCacheEntry{}, err
 			}
@@ -1228,6 +1300,7 @@ func proxyCachedCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.C
 				body:         body,
 			}
 			if resp.StatusCode == http.StatusOK {
+				cloudmode.SetHealth(true, "")
 				now := time.Now()
 				entry.expires = now.Add(rt.cacheTTL)
 				if entry.etag != "" {
@@ -1463,7 +1536,7 @@ func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte)
 	return mergeCloudLibraryBytes(rec.Body.Bytes(), cloudBody)
 }
 
-func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Client, cfg cloudmode.Config) {
+func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Client, cfg cloudmode.Config, rt cloudRoute) {
 	var reqBody []byte
 	if r.Body != nil {
 		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 16<<20))
@@ -1514,12 +1587,21 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 	ct := resp.Header.Get("Content-Type")
 	if resp.StatusCode == http.StatusNotFound {
 		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if isProxyNotFound(resp.StatusCode, ct, peek) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && isProxyNotFound(resp.StatusCode, ct, peek) {
 			writeProxy404(rw)
 			return
 		}
 		if ct != "" {
 			rw.Header().Set("Content-Type", ct)
+		}
+		for _, v := range resp.Header.Values("Content-Security-Policy") {
+			rw.Header().Add("Content-Security-Policy", v)
+		}
+		if xcto := resp.Header.Get("X-Content-Type-Options"); xcto != "" {
+			rw.Header().Set("X-Content-Type-Options", xcto)
+		}
+		if rp := resp.Header.Get("Referrer-Policy"); rp != "" {
+			rw.Header().Set("Referrer-Policy", rp)
 		}
 		rw.WriteHeader(resp.StatusCode)
 		_, _ = rw.Write(peek)
@@ -1541,18 +1623,36 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 	if lm := resp.Header.Get("Last-Modified"); lm != "" {
 		rw.Header().Set("Last-Modified", lm)
 	}
+	for _, v := range resp.Header.Values("Content-Security-Policy") {
+		rw.Header().Add("Content-Security-Policy", v)
+	}
+	if xcto := resp.Header.Get("X-Content-Type-Options"); xcto != "" {
+		rw.Header().Set("X-Content-Type-Options", xcto)
+	}
+	if rp := resp.Header.Get("Referrer-Policy"); rp != "" {
+		rw.Header().Set("Referrer-Policy", rp)
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		rw.Header().Set("Location", loc)
+	}
+	if xab := resp.Header.Get("X-Accel-Buffering"); xab != "" {
+		rw.Header().Set("X-Accel-Buffering", xab)
+	}
 	if resp.ContentLength >= 0 {
 		rw.Header().Set("Content-Length", fmt.Sprint(resp.ContentLength))
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		cloudState.clearCache()
+		if rt.syncAfter {
+			provider.SyncCloudSoon()
+		}
 	}
 	rw.WriteHeader(resp.StatusCode)
 	if resp.StatusCode == http.StatusNotModified {
 		return
 	}
 	streaming := strings.Contains(strings.ToLower(ct), "text/event-stream") ||
-		(resp.ContentLength < 0 && strings.Contains(r.URL.Path, "trace"))
+		(resp.ContentLength < 0 && (strings.Contains(r.URL.Path, "trace") || strings.Contains(r.URL.Path, pageServicePath)))
 	fl, _ := rw.(http.Flusher)
 	bufPtr := cloudCopyBufPool.Get().(*[]byte)
 	buf := *bufPtr
