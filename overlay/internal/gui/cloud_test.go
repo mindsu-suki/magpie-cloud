@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/cloudmode"
+	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -1331,5 +1334,263 @@ func TestCloudWriteRoutesAndUnchangedHashSkipsAgents(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/agents/rescan", strings.NewReader("{}")))
 	if rec.Code != http.StatusOK || touched.Load() != 1 || provider.CloudCatalogCounts().Models != 3 {
 		t.Fatalf("phase 3 /api/agents/rescan: code=%d touched=%d counts=%+v", rec.Code, touched.Load(), provider.CloudCatalogCounts())
+	}
+}
+
+func TestCloudMCPPartMergeAndLocalDirectSync(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, ".config"))
+	t.Setenv("APPDATA", filepath.Join(dir, ".config"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(dir, ".local"))
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+
+	// Install a minimal local Pi agent fixture so library.SyncCloudMCP writes its mcp.json.
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write pi: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "pi.exe"), []byte(""), 0o755); err != nil {
+		t.Fatalf("write pi.exe: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+
+	piDir := filepath.Join(dir, ".pi", "agent")
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatalf("mkdir pi dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write pi settings: %v", err)
+	}
+
+	library.ResetCloudMCPState()
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+	t.Cleanup(func() {
+		library.ResetCloudMCPState()
+		cloudState.clearCache()
+		cloudState.resetWebSession()
+	})
+
+	var figmaAgents []string
+	figmaAgents = []string{"pi"}
+	var cloudPaths []string
+	var cloudMu sync.Mutex
+
+	cloudSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/hello" {
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "wk-mcp", Path: "/"})
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		cloudMu.Lock()
+		cloudPaths = append(cloudPaths, r.Method+" "+r.URL.Path)
+		cloudMu.Unlock()
+
+		cloudAgents := []map[string]any{
+			{"id": "pi", "name": "Pi", "mcp": "/mcp/magpie/hub/pi", "remote": true, "hub": "on"},
+		}
+		cloudServers := []map[string]any{
+			{"name": "figma", "transport": "http", "url": "https://mcp.figma.com/mcp", "hub": "direct", "agents": figmaAgents},
+			{"name": "context7", "transport": "http", "url": "https://mcp.context7.com/mcp", "agents": []string{"pi"}},
+		}
+
+		switch r.URL.Path {
+		case "/api/library":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents":           cloudAgents,
+				"instructions":     map[string]any{"sets": []any{}},
+				"servers":          cloudServers,
+				"skills":           []any{},
+				"mcpHub":           true,
+				"mcpNoTrack":       false,
+				"hubFindsItself":   []string{"pi"},
+				"hubOnDemandOver":  10,
+				"hubOnDemandQuery": "tools=on-demand",
+			})
+		case "/api/library/servers/agents":
+			var in struct {
+				Name   string   `json:"name"`
+				Agents []string `json:"agents"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.Name == "figma" {
+				figmaAgents = in.Agents
+				cloudServers[0]["agents"] = figmaAgents
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"part": "mcp",
+				"mcp": map[string]any{
+					"agents":       cloudAgents,
+					"servers":      cloudServers,
+					"foundServers": []any{},
+					"projects":     []any{},
+					"plugins":      []any{},
+					"mcpHub":       true,
+					"mcpNoTrack":   false,
+				},
+				"result":   map[string]any{"changed": []string{}, "problems": []any{}},
+				"problems": []any{},
+			})
+		case "/api/library/market/server":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"part": "mcp",
+				"mcp": map[string]any{
+					"agents":   cloudAgents,
+					"servers":  cloudServers,
+					"projects": []any{},
+					"plugins":  []any{},
+					"mcpHub":   true,
+				},
+				"result":   map[string]any{"changed": []string{}, "problems": []any{}},
+				"problems": []any{},
+			})
+		case "/api/library/market/skill":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents":       cloudAgents,
+				"instructions": map[string]any{"sets": []any{}},
+				"servers":      cloudServers,
+				"skills":       []any{map[string]any{"name": "cloud-added-skill"}},
+				"mcpHub":       true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudSrv.Close()
+
+	if err := cloudmode.Save(cloudmode.Config{
+		URL:      cloudSrv.URL,
+		AdminKey: "sk-admin",
+		AgentKey: "sk-agent",
+		WebKey:   "wk-mcp",
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	var localProjectSkillHits atomic.Int32
+	local := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/library":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"agents":       []any{map[string]any{"id": "pi", "name": "Pi", "mcp": filepath.Join(piDir, "mcp.json"), "hub": "on"}},
+				"projects":     []any{map[string]any{"dir": "/local/proj"}},
+				"plugins":      []any{map[string]any{"name": "local-plugin"}},
+				"hooks":        []any{},
+				"instructions": map[string]any{"sets": []any{}},
+				"servers":      []any{},
+				"skills":       []any{},
+			})
+		case "/api/library/market/skill":
+			localProjectSkillHits.Add(1)
+			_, _ = w.Write([]byte(`{"localProjectSkill":true}`))
+		default:
+			w.WriteHeader(http.StatusTeapot)
+		}
+	})
+	h := cloudProxy(local)
+
+	// 1. POST /api/library/servers/agents returns {"part":"mcp"} merged with LOCAL agents
+	//    (never cloud's remote:true Pi) and writes direct figma + cloud hub into ~/.pi/agent/mcp.json.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/library/servers/agents",
+		bytes.NewBufferString(`{"name":"figma","agents":["pi"]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/library/servers/agents code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var mcpResp struct {
+		Part string `json:"part"`
+		MCP  struct {
+			Agents   []map[string]any `json:"agents"`
+			Servers  []map[string]any `json:"servers"`
+			Projects []map[string]any `json:"projects"`
+			Plugins  []map[string]any `json:"plugins"`
+		} `json:"mcp"`
+		Result struct {
+			Changed []string `json:"changed"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &mcpResp); err != nil {
+		t.Fatalf("unmarshal mcp response: %v (body=%s)", err, rec.Body.String())
+	}
+	if mcpResp.Part != "mcp" {
+		t.Fatalf("part = %q, want mcp", mcpResp.Part)
+	}
+	if len(mcpResp.MCP.Agents) != 1 || mcpResp.MCP.Agents[0]["id"] != "pi" {
+		t.Fatalf("expected local pi agent in merged part:mcp response, got %+v", mcpResp.MCP.Agents)
+	}
+	if remote, _ := mcpResp.MCP.Agents[0]["remote"].(bool); remote {
+		t.Fatalf("local pi agent was overwritten with cloud remote:true: %+v", mcpResp.MCP.Agents[0])
+	}
+	if len(mcpResp.MCP.Projects) != 1 || mcpResp.MCP.Projects[0]["dir"] != "/local/proj" {
+		t.Fatalf("local projects lost in merged part:mcp response: %+v", mcpResp.MCP.Projects)
+	}
+	if len(mcpResp.MCP.Plugins) != 1 || mcpResp.MCP.Plugins[0]["name"] != "local-plugin" {
+		t.Fatalf("local plugins lost in merged part:mcp response: %+v", mcpResp.MCP.Plugins)
+	}
+	if !strings.Contains(strings.Join(mcpResp.Result.Changed, ","), "pi") {
+		t.Fatalf("expected local pi in result.changed, got %+v", mcpResp.Result.Changed)
+	}
+
+	piBytes, err := os.ReadFile(filepath.Join(piDir, "mcp.json"))
+	if err != nil {
+		t.Fatalf("expected local pi mcp.json to be written: %v", err)
+	}
+	var piDoc struct {
+		MCPServers map[string]map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(piBytes, &piDoc); err != nil {
+		t.Fatalf("unmarshal pi mcp.json: %v", err)
+	}
+	if piDoc.MCPServers["figma"]["url"] != "https://mcp.figma.com/mcp" {
+		t.Fatalf("figma missing from local pi mcp.json: %+v", piDoc.MCPServers)
+	}
+	if piDoc.MCPServers["magpie"]["url"] != cloudSrv.URL+"/mcp/magpie/hub/pi" {
+		t.Fatalf("cloud hub entry missing from local pi mcp.json: %+v", piDoc.MCPServers)
+	}
+
+	// 2. POST /api/library/market/server proxies to cloud and merges part:mcp with local agents.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/library/market/server",
+		bytes.NewBufferString(`{"id":"figma","agents":["pi"]}`)))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"remote":true`) {
+		t.Fatalf("POST /api/library/market/server failed or leaked remote:true: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. POST /api/library/market/skill routes global installs to cloud and project installs (with dir) to local.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/library/market/skill",
+		bytes.NewBufferString(`{"source":"s","id":"cloud-added-skill"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "cloud-added-skill") || strings.Contains(rec.Body.String(), `"remote":true`) {
+		t.Fatalf("global POST /api/library/market/skill unexpected: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/library/market/skill",
+		bytes.NewBufferString(`{"source":"s","id":"proj-skill","dir":"/local/proj"}`)))
+	if rec.Code != http.StatusOK || localProjectSkillHits.Load() != 1 {
+		t.Fatalf("project-scoped POST /api/library/market/skill must stay local: code=%d localHits=%d body=%s", rec.Code, localProjectSkillHits.Load(), rec.Body.String())
+	}
+
+	// 4. GET /api/library preserves cloud mcpNoTrack/hubFindsItself/hubOnDemand* fields and keeps local agents.
+	cloudState.clearCache()
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/library", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/library code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"mcpNoTrack":false`, `"hubFindsItself":["pi"]`, `"hubOnDemandOver":10`, `"hubOnDemandQuery":"tools=on-demand"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /api/library missing %s: %s", want, body)
+		}
+	}
+	if strings.Contains(body, `"remote":true`) {
+		t.Fatalf("GET /api/library leaked cloud remote:true agent: %s", body)
 	}
 }

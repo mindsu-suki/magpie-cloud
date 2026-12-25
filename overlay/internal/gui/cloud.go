@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,6 +88,18 @@ var cloudState = &cloudProxyState{
 	cache:        make(map[string]cloudCacheEntry),
 	flights:      make(map[string]*cloudFlight),
 	cookieFlight: make(map[string]*cloudCookieFlight),
+}
+
+func init() {
+	if CloudOnly {
+		library.SetCloudWebMCPSync(func(ctx context.Context) error {
+			cfg := cloudmode.Load()
+			if !cfg.Configured() || cfg.WebKey == "" {
+				return nil
+			}
+			return syncCloudWebMCP(ctx, cloudmode.HTTPClient(30*time.Second), cfg, false)
+		})
+	}
 }
 
 func (s *cloudProxyState) clearCache() {
@@ -496,6 +509,7 @@ func cloudRoutes(mux *http.ServeMux) {
 		}
 		cloudState.clearCache()
 		cloudState.resetWebSession()
+		library.ResetCloudMCPState()
 		counts := fetched.Apply()
 		if cfg.WebKey == "" {
 			if _, err := library.SyncCloudLibrary(ctx); err != nil {
@@ -517,10 +531,13 @@ func cloudRoutes(mux *http.ServeMux) {
 			fail(rw, err)
 			return
 		}
-		if cloudmode.Load().WebKey == "" {
+		cfg := cloudmode.Load()
+		if cfg.WebKey == "" {
 			if _, err := library.SyncCloudLibrary(ctx); err != nil {
 				log.Printf("cloud: library sync: %v", err)
 			}
+		} else if err := syncCloudWebMCP(ctx, cloudmode.HTTPClient(25*time.Second), cfg, true); err != nil {
+			log.Printf("cloud: web mcp sync: %v", err)
 		}
 		writeJSON(rw, currentCloudStatus())
 	})
@@ -531,6 +548,7 @@ func cloudRoutes(mux *http.ServeMux) {
 		}
 		cloudState.clearCache()
 		cloudState.resetWebSession()
+		library.ResetCloudMCPState()
 		provider.ResetCloudCatalog()
 		writeJSON(rw, currentCloudStatus())
 	})
@@ -755,14 +773,15 @@ func isCloudLibrarySubroute(path string) bool {
 	case sub == "instr-preview" || strings.HasPrefix(sub, "instructions/"):
 		return true
 	// Skills
-	case sub == "skill" || strings.HasPrefix(sub, "skills/") || sub == "check/skills" || sub == "market/skills":
+	case sub == "skill" || strings.HasPrefix(sub, "skills/") || sub == "check/skills" ||
+		sub == "market/skills" || sub == "market/skill":
 		return true
 	// MCP
 	case strings.HasPrefix(sub, "servers/") || strings.HasPrefix(sub, "mcp/") ||
 		sub == "mcp-signin" || strings.HasPrefix(sub, "mcp-signin/") ||
 		sub == "mcp-account" || sub == "mcp-signout" ||
 		sub == "mcp-icon" || strings.HasPrefix(sub, "mcp-icon/") ||
-		sub == "check/servers" || sub == "market/servers":
+		sub == "check/servers" || sub == "market/servers" || sub == "market/server":
 		return true
 	}
 	return false
@@ -776,13 +795,20 @@ var cloudLibraryFields = []string{
 	"instructions",
 	// MCP
 	"servers", "foundServers",
-	"mcpHub", "hubPath", "hubNote", "hubName", "hubAllTools", "hubCode",
+	"mcpHub", "mcpNoTrack", "hubPath", "hubNote", "hubName",
+	"hubAllTools", "hubCode", "hubFindsItself", "hubOnDemandOver", "hubOnDemandQuery",
 	// Skills
 	"skills", "skillGroups", "foundSkills", "sameNameSkills",
 	"newFoundSkills", "newSkills", "copySkills", "sharedSkills",
 	"sharedDir", "autoUpdateSkills", "skillOwnWay",
 	"skillRouter", "skillRouterName", "skillRouterNamed",
 }
+
+// localMCPPartFields are the keys inside a partial MCP response
+// ({"part":"mcp","mcp":{...}}) that belong to this computer rather than the
+// cloud host. Keeping them local prevents cloud's remote-agent views (e.g. Pi
+// marked remote:true on Docker) from overwriting this computer's agents.
+var localMCPPartFields = []string{"agents", "projects", "plugins"}
 
 func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	if strings.HasPrefix(path, pluginPagePrefix) {
@@ -1363,6 +1389,13 @@ func proxyCachedCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.C
 	writeCachedEntry(rw, r, e)
 }
 
+func localLibraryPath(rawQuery string) string {
+	if rawQuery != "" {
+		return "/api/library?" + rawQuery
+	}
+	return "/api/library"
+}
+
 func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handler, client *http.Client, cfg cloudmode.Config, rt cloudRoute) {
 	if r.Method == http.MethodGet && rt.cacheTTL > 0 {
 		cacheKey := "LIB GET " + r.URL.Path + "?" + r.URL.RawQuery
@@ -1389,7 +1422,7 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 				localWG.Add(1)
 				go func() {
 					defer localWG.Done()
-					localReq := httptest.NewRequest(http.MethodGet, "/api/library", nil).WithContext(ctx)
+					localReq := httptest.NewRequest(http.MethodGet, localLibraryPath(r.URL.RawQuery), nil).WithContext(ctx)
 					rec := httptest.NewRecorder()
 					next.ServeHTTP(rec, localReq)
 					localRec = rec
@@ -1426,7 +1459,24 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 				body:         body,
 			}
 			if resp.StatusCode == http.StatusOK && isRootLib && strings.Contains(ct, "json") && localRec != nil && localRec.Code == http.StatusOK {
-				if merged, ok := mergeCloudLibraryBytes(localRec.Body.Bytes(), body); ok {
+				var localRes *library.Result
+				if mcpHub, servers, ok := extractCloudMCPPayload(body); ok && library.CloudMCPNeedsSync(mcpHub, servers) {
+					res, serr := library.SyncCloudMCPIfChanged(mcpHub, servers)
+					if serr != nil {
+						log.Printf("cloud: local mcp sync on library read: %v", serr)
+					} else {
+						localRes = res
+						if res != nil && len(res.Changed) > 0 {
+							localReq := httptest.NewRequest(http.MethodGet, localLibraryPath(r.URL.RawQuery), nil).WithContext(ctx)
+							rec := httptest.NewRecorder()
+							next.ServeHTTP(rec, localReq)
+							if rec.Code == http.StatusOK {
+								localRec = rec
+							}
+						}
+					}
+				}
+				if merged, ok := mergeCloudLibraryBytes(localRec.Body.Bytes(), body, localRes); ok {
 					entry.contentType = "application/json"
 					entry.etag = ""
 					entry.body = merged
@@ -1455,6 +1505,15 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 	var reqBody []byte
 	if r.Body != nil {
 		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	}
+	// Installing a market skill into a local project folder (non-empty "dir")
+	// touches the local filesystem and must stay local.
+	if r.Method == http.MethodPost && r.URL.Path == "/api/library/market/skill" && hasLocalProjectDir(reqBody) {
+		r2 := r.Clone(r.Context())
+		r2.Body = io.NopCloser(bytes.NewReader(reqBody))
+		next.ServeHTTP(rw, r2)
+		cloudState.clearPrefix("LIB GET /api/library")
+		return
 	}
 	webBase := cfg.EffectiveWebURL()
 	do := func(refresh bool) (*http.Response, error) {
@@ -1507,11 +1566,23 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 		writeProxy404(rw)
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	isWrite := r.Method != http.MethodGet && r.Method != http.MethodHead && resp.StatusCode >= 200 && resp.StatusCode < 300
+	if isWrite {
 		cloudState.clearCache()
 	}
 	if resp.StatusCode == http.StatusOK && strings.Contains(ct, "json") {
-		if merged, ok := mergeCloudLibraryView(r, next, body); ok {
+		var localRes *library.Result
+		if isWrite {
+			if mcpHub, servers, ok := extractCloudMCPPayload(body); ok {
+				res, serr := library.SyncCloudMCP(mcpHub, servers)
+				if serr != nil {
+					log.Printf("cloud: local mcp sync after %s: %v", r.URL.Path, serr)
+				} else {
+					localRes = res
+				}
+			}
+		}
+		if merged, ok := mergeCloudLibraryView(r, next, body, localRes); ok {
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(http.StatusOK)
 			_, _ = rw.Write(merged)
@@ -1521,6 +1592,16 @@ func proxyMergedLibrary(rw http.ResponseWriter, r *http.Request, next http.Handl
 	rw.Header().Set("Content-Type", ct)
 	rw.WriteHeader(resp.StatusCode)
 	_, _ = rw.Write(body)
+}
+
+func hasLocalProjectDir(reqBody []byte) bool {
+	if !bytes.Contains(reqBody, []byte(`"dir"`)) {
+		return false
+	}
+	var in struct {
+		Dir string `json:"dir"`
+	}
+	return json.Unmarshal(reqBody, &in) == nil && strings.TrimSpace(in.Dir) != ""
 }
 
 func isFullLibraryPayload(cloudBody []byte) (map[string]json.RawMessage, bool) {
@@ -1542,7 +1623,146 @@ func isFullLibraryPayload(cloudBody []byte) (map[string]json.RawMessage, bool) {
 	return cloudObj, true
 }
 
-func mergeCloudLibraryBytes(localBody, cloudBody []byte) ([]byte, bool) {
+func isMCPPartPayload(cloudBody []byte) (map[string]json.RawMessage, map[string]json.RawMessage, bool) {
+	if !bytes.Contains(cloudBody, []byte(`"part"`)) || !bytes.Contains(cloudBody, []byte(`"mcp"`)) {
+		return nil, nil, false
+	}
+	var cloudObj map[string]json.RawMessage
+	if err := json.Unmarshal(cloudBody, &cloudObj); err != nil || cloudObj == nil {
+		return nil, nil, false
+	}
+	var part string
+	if err := json.Unmarshal(cloudObj["part"], &part); err != nil || part != "mcp" {
+		return nil, nil, false
+	}
+	var mcpObj map[string]json.RawMessage
+	if err := json.Unmarshal(cloudObj["mcp"], &mcpObj); err != nil || mcpObj == nil {
+		return nil, nil, false
+	}
+	return cloudObj, mcpObj, true
+}
+
+func extractCloudMCPPayload(cloudBody []byte) (bool, []library.Server, bool) {
+	var src map[string]json.RawMessage
+	if _, mcpObj, ok := isMCPPartPayload(cloudBody); ok {
+		src = mcpObj
+	} else if fullObj, ok := isFullLibraryPayload(cloudBody); ok {
+		src = fullObj
+	} else {
+		return false, nil, false
+	}
+	rawServers, ok := src["servers"]
+	if !ok {
+		return false, nil, false
+	}
+	trimmed := bytes.TrimSpace(rawServers)
+	if !bytes.HasPrefix(trimmed, []byte("[")) {
+		return false, nil, false
+	}
+	var servers []library.Server
+	if err := json.Unmarshal(trimmed, &servers); err != nil {
+		return false, nil, false
+	}
+	var mcpHub bool
+	if rawHub, ok := src["mcpHub"]; ok {
+		_ = json.Unmarshal(rawHub, &mcpHub)
+	}
+	return mcpHub, servers, true
+}
+
+func appendUniqueProblems(base, extra []library.Problem) []library.Problem {
+	if len(extra) == 0 {
+		return base
+	}
+	out := slices.Clone(base)
+	for _, p := range extra {
+		dup := slices.ContainsFunc(out, func(x library.Problem) bool {
+			return x.Agent == p.Agent && x.What == p.What && x.Error == p.Error
+		})
+		if !dup {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func mergeLocalMCPResult(obj map[string]json.RawMessage, localRes *library.Result) {
+	if localRes == nil || (len(localRes.Changed) == 0 && len(localRes.Problems) == 0) {
+		return
+	}
+	var resObj map[string]json.RawMessage
+	if raw, ok := obj["result"]; ok && len(raw) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+		_ = json.Unmarshal(raw, &resObj)
+	}
+	if resObj == nil {
+		resObj = map[string]json.RawMessage{}
+	}
+	if len(localRes.Changed) > 0 {
+		var changed []string
+		if raw, ok := resObj["changed"]; ok {
+			_ = json.Unmarshal(raw, &changed)
+		}
+		for _, id := range localRes.Changed {
+			if !slices.Contains(changed, id) {
+				changed = append(changed, id)
+			}
+		}
+		if b, err := json.Marshal(changed); err == nil {
+			resObj["changed"] = b
+		}
+	}
+	if len(localRes.Problems) > 0 {
+		var rProbs []library.Problem
+		if raw, ok := resObj["problems"]; ok {
+			_ = json.Unmarshal(raw, &rProbs)
+		}
+		rProbs = appendUniqueProblems(rProbs, localRes.Problems)
+		if b, err := json.Marshal(rProbs); err == nil {
+			resObj["problems"] = b
+		}
+
+		var topProbs []library.Problem
+		if raw, ok := obj["problems"]; ok {
+			_ = json.Unmarshal(raw, &topProbs)
+		}
+		topProbs = appendUniqueProblems(topProbs, localRes.Problems)
+		if b, err := json.Marshal(topProbs); err == nil {
+			obj["problems"] = b
+		}
+	}
+	if b, err := json.Marshal(resObj); err == nil {
+		obj["result"] = b
+	}
+}
+
+func mergeMCPPartBytes(localBody, cloudBody []byte, localRes *library.Result) ([]byte, bool) {
+	cloudObj, mcpObj, ok := isMCPPartPayload(cloudBody)
+	if !ok {
+		return nil, false
+	}
+	var localObj map[string]json.RawMessage
+	if err := json.Unmarshal(localBody, &localObj); err != nil || localObj == nil {
+		return nil, false
+	}
+	for _, k := range localMCPPartFields {
+		if v, ok := localObj[k]; ok {
+			mcpObj[k] = v
+		}
+	}
+	mcpBytes, err := json.Marshal(mcpObj)
+	if err != nil {
+		return nil, false
+	}
+	cloudObj["mcp"] = mcpBytes
+	mergeLocalMCPResult(cloudObj, localRes)
+	out, err := json.Marshal(cloudObj)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func mergeCloudLibraryBytes(localBody, cloudBody []byte, localRes *library.Result) ([]byte, bool) {
 	cloudObj, ok := isFullLibraryPayload(cloudBody)
 	if !ok {
 		return nil, false
@@ -1556,6 +1776,22 @@ func mergeCloudLibraryBytes(localBody, cloudBody []byte) ([]byte, bool) {
 			localObj[k] = v
 		}
 	}
+	if v, ok := cloudObj["result"]; ok {
+		localObj["result"] = v
+	}
+	if v, ok := cloudObj["problems"]; ok {
+		var cloudProbs, localProbs []library.Problem
+		_ = json.Unmarshal(v, &cloudProbs)
+		if lv, lok := localObj["problems"]; lok {
+			_ = json.Unmarshal(lv, &localProbs)
+		}
+		if merged := appendUniqueProblems(localProbs, cloudProbs); len(merged) > 0 {
+			if b, err := json.Marshal(merged); err == nil {
+				localObj["problems"] = b
+			}
+		}
+	}
+	mergeLocalMCPResult(localObj, localRes)
 	out, err := json.Marshal(localObj)
 	if err != nil {
 		return nil, false
@@ -1564,19 +1800,65 @@ func mergeCloudLibraryBytes(localBody, cloudBody []byte) ([]byte, bool) {
 }
 
 // mergeCloudLibraryView overlays cloud Instructions, MCP, and Skills fields
-// onto the local GET /api/library JSON so local agents, hooks, env, subagents,
-// commands, rules, plugins, and projects remain intact.
-func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte) ([]byte, bool) {
-	if _, ok := isFullLibraryPayload(cloudBody); !ok {
+// onto the local GET /api/library JSON (or keeps local agents/projects/plugins
+// inside a partial {"part":"mcp"} reply) so local agents, hooks, env,
+// subagents, commands, rules, plugins, and projects remain intact.
+func mergeCloudLibraryView(r *http.Request, next http.Handler, cloudBody []byte, localRes *library.Result) ([]byte, bool) {
+	_, _, isMCPPart := isMCPPartPayload(cloudBody)
+	_, isFull := isFullLibraryPayload(cloudBody)
+	if !isMCPPart && !isFull {
 		return nil, false
 	}
-	localReq := httptest.NewRequest(http.MethodGet, "/api/library", nil).WithContext(r.Context())
+	path := "/api/library"
+	if isMCPPart {
+		path = "/api/library?glance=1"
+	}
+	localReq := httptest.NewRequest(http.MethodGet, path, nil).WithContext(r.Context())
 	rec := httptest.NewRecorder()
 	next.ServeHTTP(rec, localReq)
 	if rec.Code != http.StatusOK {
 		return nil, false
 	}
-	return mergeCloudLibraryBytes(rec.Body.Bytes(), cloudBody)
+	if isMCPPart {
+		return mergeMCPPartBytes(rec.Body.Bytes(), cloudBody, localRes)
+	}
+	return mergeCloudLibraryBytes(rec.Body.Bytes(), cloudBody, localRes)
+}
+
+func syncCloudWebMCP(ctx context.Context, client *http.Client, cfg cloudmode.Config, force bool) error {
+	if !cfg.Configured() || cfg.WebKey == "" {
+		return nil
+	}
+	resp, err := doCloudWebGET(ctx, client, cfg, "/api/library", "glance=1", "application/json", "")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		return fmt.Errorf("cloud web /api/library answered %d: %s", resp.StatusCode, msg)
+	}
+	mcpHub, servers, ok := extractCloudMCPPayload(body)
+	if !ok {
+		return nil
+	}
+	if force {
+		_, err = library.SyncCloudMCP(mcpHub, servers)
+		return err
+	}
+	_, err = library.SyncCloudMCPIfChanged(mcpHub, servers)
+	return err
 }
 
 func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Client, cfg cloudmode.Config, rt cloudRoute) {
@@ -1790,6 +2072,8 @@ func handleCloudSync(rw http.ResponseWriter, r *http.Request, client *http.Clien
 		if _, err := library.SyncCloudLibrary(syncCtx); err != nil {
 			log.Printf("cloud: library sync: %v", err)
 		}
+	} else if err := syncCloudWebMCP(syncCtx, client, cfg, false); err != nil {
+		log.Printf("cloud: web mcp sync: %v", err)
 	}
 	cloudState.clearCache()
 	writeJSON(rw, struct {

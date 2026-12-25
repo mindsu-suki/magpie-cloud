@@ -114,8 +114,8 @@ jobs:
           go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
           go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray|TestCloudRefreshAllAndForceSync|TestCloudCatalogHashSkipsUnchanged|TestKeepCodexDaemonCurrent'
           go test -tags nogui ./internal/agent -run 'TestCloudDirectAgentWiring|TestCodexDaemonLooksOnWrites|TestCodexDaemonDoesNotSpinOnStashWriteFailure|TestCodexNoticeKeepsTheDaemonCurrent'
-          go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID'
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudSyncAndAgentsRescan|TestCloudWriteRoutesAndUnchangedHashSkipsAgents|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
+          go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID|TestSyncCloudMCPDirectAndRoutedServers'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudSyncAndAgentsRescan|TestCloudWriteRoutesAndUnchangedHashSkipsAgents|TestCloudMCPPartMergeAndLocalDirectSync|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
 
       - name: Split core and plugin i18n assets by language
         if: steps.need.outputs.build == 'true'
@@ -244,12 +244,12 @@ jobs:
           Update directly inside Magpie: **Settings → About → Version → Check**.
 
           ### Changes in this release
-          - **Canonical model-list hash gating & auto-sync to agents**:
-            - Added deterministic \`canonicalCatalogHash\` (URL, models, providers' id/name/icon/off, routing groups, gateway groups) across both disk cache loading and cloud syncs, ignoring volatile fields such as \`gateway.calls\` and timestamps. When the hash is unchanged, disk writes, \`catalog.Touched()\`, agent catalog writes, and Codex daemon checks are skipped entirely.
-            - Removed unconditional \`agent.SyncCatalog()\` calls from startup (\`backend.go\`), \`/api/sync\`, \`/api/cloud/sync\`, and \`/api/agents/rescan\`; \`/api/cloud/save\` only forces a resync when URL or agent key changed without a catalog hash change.
-            - Updated \`SyncCloudSoon()\` to use race-free 300 ms debouncing with \`ForceSyncCloudNow\` (bypassing stale 304 ETags), and enabled \`preferWeb: true\` for all \`POST /api/groups/*\` actions plus \`POST /api/providers/{arrange,delete}\` (leaving read-only group POSTs like \`plan\`/\`draft\`/\`preview\` out of \`syncAfter\`).
-          - **Automatic idle Codex daemon restart**:
-            - Enabled \`agent.KeepCodexDaemonCurrent(backendCtx)\` in \`CloudOnly\` startup (\`internal/gui/backend.go\`). Whenever Codex's model list actually changes and no Codex CLI session is attached, magpie automatically runs \`codex app-server daemon restart\`; unchanged model lists never touch the daemon.
+          - **Fix partial MCP response merge (prevents cloud \`remote: true\` agents from overwriting local agents)**:
+            - Extended \`mergeCloudLibraryView\` (\`overlay/internal/gui/cloud.go\`) to handle partial MCP responses (\`{"part":"mcp","mcp":{...}}\`) returned by \`POST /api/library/servers/*\` and \`POST /api/library/market/server\`, preserving local \`agents\`, \`projects\`, and \`plugins\` instead of letting cloud's remote-agent views (e.g. Pi marked \`remote: true\` on Docker) block local agents on direct servers like Figma.
+            - Added \`/api/library/market/server\` and \`/api/library/market/skill\` (keeping project-scoped \`dir\` installs local) to \`isCloudLibrarySubroute\`, and added \`mcpNoTrack\`, \`hubFindsItself\`, \`hubOnDemandOver\`, and \`hubOnDemandQuery\` to \`cloudLibraryFields\`.
+          - **Sync cloud direct MCP servers & router entries to local agent configs**:
+            - Added \`library.SyncCloudMCP\` / \`SyncCloudMCPIfChanged\` (\`overlay/internal/library/cloud.go\`) to mirror cloud's \`mcpHub\` router entries and locally runnable direct servers (such as \`figma\` at \`https://mcp.figma.com/mcp\`) into local agents' MCP files (\`~/.pi/agent/mcp.json\`, \`~/.claude.json\`, \`~/.codex/config.toml\`, etc.) via \`syncMCPOnly\`, while skipping cloud-host-only commands, plugin servers, and internal loopback endpoints, and keeping user-written entries untouched.
+            - Runs synchronously on cloud MCP mutations (merging local \`changed\` and \`problems\` into the UI reply), hash-gated on \`GET /api/library\`, on \`/api/cloud/sync\` and \`/api/sync\`, and periodically via \`KeepCloudLibrarySynced\` when \`WebKey\` is configured.
           EOF
           ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
           if [ -f dist/DELTAS.json ]; then
