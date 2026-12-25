@@ -158,6 +158,7 @@ var (
 	cloudDiskLoaded bool
 	cloudSyncing    atomic.Bool
 	cloudSyncDirty  atomic.Bool
+	cloudSyncGen    atomic.Uint64
 	cloudSoonMu     sync.Mutex
 	cloudSoonAt     time.Time
 )
@@ -203,6 +204,11 @@ func CloudCatalogCounts() CloudCounts {
 
 // ResetCloudCatalog clears the in-memory and on-disk cloud catalog snapshot.
 func ResetCloudCatalog() {
+	cloudSyncGen.Add(1)
+	cloudSyncDirty.Store(false)
+	cloudSoonMu.Lock()
+	cloudSoonAt = time.Time{}
+	cloudSoonMu.Unlock()
 	cloudMu.Lock()
 	cloudSnap = cloudSnapshot{}
 	cloudSyncState = cloudSyncCache{}
@@ -696,6 +702,7 @@ func refreshCloudLists(ctx context.Context) []Listed {
 }
 
 func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
+	startGen := cloudSyncGen.Load()
 	cfg := cloudmode.Load()
 	if !cfg.Configured() {
 		cloudmode.SetHealth(false, "cloud server not configured")
@@ -768,6 +775,9 @@ func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 
 	// Second fast path: server returned 200 without ETag, but raw bytes are identical.
 	if snapLoaded && snapRawHash != "" && rawHash == snapRawHash && fileExists(cloudCachePath()) {
+		if cloudSyncGen.Load() != startGen {
+			return CloudCounts{}, nil
+		}
 		cloudMu.Lock()
 		cloudSyncState = nextState
 		cloudMu.Unlock()
@@ -815,6 +825,9 @@ func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 	}
 	snap := buildCloudSnapshot(cf, rawHash)
 
+	if cloudSyncGen.Load() != startGen {
+		return CloudCounts{}, nil
+	}
 	catalogChanged := !snapLoaded || snap.catalogHash != prevCatalogHash
 
 	cloudMu.Lock()
@@ -855,12 +868,19 @@ func SyncCloudSoon() {
 		defer cloudSyncing.Store(false)
 		for {
 			for cloudSyncDirty.Swap(false) {
+				gen := cloudSyncGen.Load()
 				cloudSoonMu.Lock()
 				wait := cloudSoonWait - time.Since(cloudSoonAt)
 				cloudSoonMu.Unlock()
 				if wait > 0 {
 					time.Sleep(wait)
+					if cloudSyncGen.Load() != gen {
+						continue
+					}
 					cloudSyncDirty.Store(false)
+				}
+				if cloudSyncGen.Load() != gen {
+					continue
 				}
 				cloudSoonMu.Lock()
 				cloudSoonAt = time.Now()
