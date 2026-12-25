@@ -113,7 +113,7 @@ jobs:
           go test -tags nogui ./internal/plugin -run TestCloudDisablesPluginHostFromInit
           go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
           go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray|TestCloudRefreshAllAndForceSync|TestCloudCatalogHashSkipsUnchanged|TestKeepCodexDaemonCurrent'
-          go test -tags nogui ./internal/agent -run 'TestCloudDirectAgentWiring|TestCodexDaemonLooksOnWrites|TestCodexDaemonDoesNotSpinOnStashWriteFailure|TestCodexNoticeKeepsTheDaemonCurrent'
+          go test -tags nogui ./internal/agent -run 'TestCloudDirectAgentWiring|TestClaudeDisconnectIgnoresStaleGroupAndUnroutedTiersInConnectWas|TestCodexDaemonLooksOnWrites|TestCodexDaemonDoesNotSpinOnStashWriteFailure|TestCodexNoticeKeepsTheDaemonCurrent'
           go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID|TestSyncCloudMCPDirectAndRoutedServers'
           go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudSyncAndAgentsRescan|TestCloudWriteRoutesAndUnchangedHashSkipsAgents|TestCloudMCPPartMergeAndLocalDirectSync|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
 
@@ -244,12 +244,11 @@ jobs:
           Update directly inside Magpie: **Settings → About → Version → Check**.
 
           ### Changes in this release
-          - **Fix partial MCP response merge (prevents cloud \`remote: true\` agents from overwriting local agents)**:
-            - Extended \`mergeCloudLibraryView\` (\`overlay/internal/gui/cloud.go\`) to handle partial MCP responses (\`{"part":"mcp","mcp":{...}}\`) returned by \`POST /api/library/servers/*\` and \`POST /api/library/market/server\`, preserving local \`agents\`, \`projects\`, and \`plugins\` instead of letting cloud's remote-agent views (e.g. Pi marked \`remote: true\` on Docker) block local agents on direct servers like Figma.
-            - Added \`/api/library/market/server\` and \`/api/library/market/skill\` (keeping project-scoped \`dir\` installs local) to \`isCloudLibrarySubroute\`, and added \`mcpNoTrack\`, \`hubFindsItself\`, \`hubOnDemandOver\`, and \`hubOnDemandQuery\` to \`cloudLibraryFields\`.
-          - **Sync cloud direct MCP servers & router entries to local agent configs**:
-            - Added \`library.SyncCloudMCP\` / \`SyncCloudMCPIfChanged\` (\`overlay/internal/library/cloud.go\`) to mirror cloud's \`mcpHub\` router entries and locally runnable direct servers (such as \`figma\` at \`https://mcp.figma.com/mcp\`) into local agents' MCP files (\`~/.pi/agent/mcp.json\`, \`~/.claude.json\`, \`~/.codex/config.toml\`, etc.) via \`syncMCPOnly\`, while skipping cloud-host-only commands, plugin servers, and internal loopback endpoints, and keeping user-written entries untouched.
-            - Runs synchronously on cloud MCP mutations (merging local \`changed\` and \`problems\` into the UI reply), hash-gated on \`GET /api/library\`, on \`/api/cloud/sync\` and \`/api/sync\`, and periodically via \`KeepCloudLibrarySynced\` when \`WebKey\` is configured.
+          - **Fix Claude Code Disconnect failing with \`opus: pick a model through magpie for Claude Code first\`**:
+            - Updated \`wasOn\` and \`takeOff\` (\`internal/agent/applied.go\`) to recognize deleted Magpie routing group references (\`auto/...\`, \`group/...\`) in \`connect.was\` and active agent configs via \`provider.IsGroupRef\`, so stale deleted routing groups (e.g. \`auto/qwen4-max[1m]\`) are no longer mistaken for non-Magpie models when disconnecting.
+            - Guarded secondary field restoration in \`takeOff\` so Magpie-only fields whose \`Options\` are empty once unwired (such as Claude Code's \`opus\`/\`sonnet\`/\`haiku\`/\`subagent\`/\`advisor\`/\`auto_mode\`/\`login\` tiers) are never restored after \`Unwire\`.
+          - **Previous release fixes included**:
+            - Partial MCP response merge preserving local \`agents\`/\`projects\`/\`plugins\` and local sync of cloud direct MCP servers (such as Figma).
           EOF
           ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
           if [ -f dist/DELTAS.json ]; then

@@ -20,7 +20,7 @@ index fc300179..8dccd920 100644
  // skey is a stash key of this computer's Alma ("alma.takeout") as this
  // side's.
 diff --git a/internal/agent/applied.go b/internal/agent/applied.go
-index 19ab5f6e..8bc3a920 100644
+index 19ab5f6e..c4ae4148 100644
 --- a/internal/agent/applied.go
 +++ b/internal/agent/applied.go
 @@ -17,6 +17,7 @@ import (
@@ -40,6 +40,80 @@ index 19ab5f6e..8bc3a920 100644
  		if used := a.LastUsed(); bypassed(used, rec.At, lastSeen(a.ID)) {
  			return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
  				Detail: a.Name + " was used at " + used.Format("15:04") + " but none of its requests reached magpie — one started before magpie set it up still runs on its old config: restart it"}
+@@ -654,7 +655,7 @@ func (a *Agent) setUp() bool {
+ 	for k, v := range rec.Fields {
+ 		// magpie/<model> as magpie wrote it, its model since gone from the
+ 		// catalog too
+-		if f := a.Field(k); f != nil && (v == magpieID || prefixed(v) || magpieValue(a, *f, v, rec.Fields)) {
++		if f := a.Field(k); f != nil && (v == magpieID || prefixed(v) || magpieValue(a, *f, v, rec.Fields) || a.wasMagpieGroup(*f, v)) {
+ 			return true
+ 		}
+ 	}
+@@ -687,7 +688,7 @@ func (a *Agent) Wired() bool {
+ 	}
+ 	vals := a.Values()
+ 	for _, f := range a.Fields {
+-		if v := vals[f.Key]; v == magpieID || magpieValue(a, f, v, vals) || a.Routed != nil && setAsGroup(a.ID, f.Key, v) && a.Routed() {
++		if v := vals[f.Key]; v == magpieID || magpieValue(a, f, v, vals) || a.wasMagpieGroup(f, v) && (a.Routed == nil || a.Routed()) || a.Routed != nil && setAsGroup(a.ID, f.Key, v) && a.Routed() {
+ 			return !a.handWired()
+ 		}
+ 	}
+@@ -1053,7 +1054,7 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
+ 		}
+ 		// set by magpie: as it set it, or its group by the model's name
+ 		set := v != "" && (rec.Fields[f.Key] == v || sameGroup(rec.Fields[f.Key], v)) && before[f.Key] == v
+-		if v == "" || !set && v != magpieID && !magpieValue(a, f, v, vals) {
++		if v == "" || !set && v != magpieID && !magpieValue(a, f, v, vals) && !a.wasMagpieGroup(f, v) {
+ 			continue
+ 		}
+ 		if f.Back != nil && was[f.Key] != "" {
+@@ -1067,7 +1068,7 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
+ 	// a field its own Set left empty goes back to what it was on before
+ 	// Connect (Goose's own provider and model)
+ 	after := a.Values()
+-	for _, f := range a.Fields {
++	for i, f := range a.Fields {
+ 		// the user's own setting is as they left it, not as it was at connect
+ 		if f.Own {
+ 			continue
+@@ -1078,7 +1079,10 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
+ 		} else if after[f.Key] != "" {
+ 			continue
+ 		}
+-		if w := was[f.Key]; w != "" && w != magpieID && !magpieValue(a, f, w, was) {
++		if !back[f.Key] && i > 0 && f.Options != nil && len(f.Options(a.Values())) == 0 {
++			continue
++		}
++		if w := was[f.Key]; w != "" && w != magpieID && !magpieValue(a, f, w, was) && !a.wasMagpieGroup(f, w) {
+ 			if err := put(w); err != nil {
+ 				return before, fmt.Errorf("%s: %w", f.Label, err)
+ 			}
+@@ -1092,6 +1096,16 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
+ 	return before, nil
+ }
+ 
++// wasMagpieGroup reports whether v names a magpie routing group (auto/... or
++// group/...), even after that group has been removed from the live catalog.
++func (a *Agent) wasMagpieGroup(f Field, v string) bool {
++	if v == "" || f.owns(v) {
++		return false
++	}
++	m, _, one := a.split(v)
++	return one && provider.IsGroupRef(strings.TrimPrefix(m, magpieID+"/"))
++}
++
+ // wasOn is what each field was on before Connect, for Disconnect to put
+ // back; nil when that isn't known. Connected while on a provider named
+ // magpie it had by hand, what it was on then is magpie's route, its thinking
+@@ -1099,7 +1113,7 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
+ func (a *Agent) wasOn() (was map[string]string) {
+ 	json.Unmarshal([]byte(unstashPeek(a.ID+".connect.was")), &was)
+ 	for _, f := range a.Fields {
+-		if w := was[f.Key]; w == magpieID || magpieValue(a, f, w, was) {
++		if w := was[f.Key]; w == magpieID || magpieValue(a, f, w, was) || a.wasMagpieGroup(f, w) {
+ 			return nil
+ 		}
+ 	}
 diff --git a/internal/agent/gatewaykey.go b/internal/agent/gatewaykey.go
 index a8d1d4f5..37f42d36 100644
 --- a/internal/agent/gatewaykey.go
