@@ -112,10 +112,10 @@ jobs:
           go test -tags nogui ./internal/cloudmode
           go test -tags nogui ./internal/plugin -run TestCloudDisablesPluginHostFromInit
           go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
-          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray|TestCloudRefreshAllAndForceSync'
-          go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
+          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray|TestCloudRefreshAllAndForceSync|TestCloudCatalogHashSkipsUnchanged|TestKeepCodexDaemonCurrent'
+          go test -tags nogui ./internal/agent -run 'TestCloudDirectAgentWiring|TestCodexDaemonLooksOnWrites|TestCodexDaemonDoesNotSpinOnStashWriteFailure|TestCodexNoticeKeepsTheDaemonCurrent'
           go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID'
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudSyncAndAgentsRescan|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudSyncAndAgentsRescan|TestCloudWriteRoutesAndUnchangedHashSkipsAgents|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
 
       - name: Split core and plugin i18n assets by language
         if: steps.need.outputs.build == 'true'
@@ -244,11 +244,12 @@ jobs:
           Update directly inside Magpie: **Settings → About → Version → Check**.
 
           ### Changes in this release
-          - **Fixed model list refresh & Agent catalog updates in cloud mode**:
-            - Intercepted \`POST /api/sync\` in \`cloudProxy\` so it forwards to cloud \`magpie web\` \`POST /api/sync\` when \`WebKey\` is configured (preserving cloud \`unread\`/\`partly\` while keeping local \`state()\`), runs \`provider.ForceSyncCloudNow\` (bypassing stale 304 ETags), refreshes the local cloud catalog cache, and triggers \`agent.SyncCatalog()\`.
-            - Added \`CloudOnly\` early returns to \`provider.RefreshAll\` and \`provider.RefreshLists\` so clicking refresh or running \`magpie sync\` never probes synthetic cloud providers with the dummy \`"cloud"\` key (which caused all enabled providers to report as unread).
-            - Updated \`POST /api/cloud/sync\` to use \`ForceSyncCloudNow\`, and made \`POST /api/agents/rescan\` perform a best-effort \`ForceSyncCloudNow\` before returning local agent state.
-          - **Rebased \`cloud.patch\`** onto latest upstream \`yetone/magpie\` (\`upstream:${UP_SHORT}\`), updating \`internal/gateway/gateway.go\` and \`internal/provider/models.go\` (\`fetchNewWith\`).
+          - **Canonical model-list hash gating & auto-sync to agents**:
+            - Added deterministic \`canonicalCatalogHash\` (URL, models, providers' id/name/icon/off, routing groups, gateway groups) across both disk cache loading and cloud syncs, ignoring volatile fields such as \`gateway.calls\` and timestamps. When the hash is unchanged, disk writes, \`catalog.Touched()\`, agent catalog writes, and Codex daemon checks are skipped entirely.
+            - Removed unconditional \`agent.SyncCatalog()\` calls from startup (\`backend.go\`), \`/api/sync\`, \`/api/cloud/sync\`, and \`/api/agents/rescan\`; \`/api/cloud/save\` only forces a resync when URL or agent key changed without a catalog hash change.
+            - Updated \`SyncCloudSoon()\` to use race-free 300 ms debouncing with \`ForceSyncCloudNow\` (bypassing stale 304 ETags), and enabled \`preferWeb: true\` for all \`POST /api/groups/*\` actions plus \`POST /api/providers/{arrange,delete}\` (leaving read-only group POSTs like \`plan\`/\`draft\`/\`preview\` out of \`syncAfter\`).
+          - **Automatic idle Codex daemon restart**:
+            - Enabled \`agent.KeepCodexDaemonCurrent(backendCtx)\` in \`CloudOnly\` startup (\`internal/gui/backend.go\`). Whenever Codex's model list actually changes and no Codex CLI session is attached, magpie automatically runs \`codex app-server daemon restart\`; unchanged model lists never touch the daemon.
           EOF
           ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
           if [ -f dist/DELTAS.json ]; then

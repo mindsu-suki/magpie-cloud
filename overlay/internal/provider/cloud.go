@@ -111,13 +111,14 @@ type cloudCacheFile struct {
 }
 
 type cloudSnapshot struct {
-	url       string
-	hash      string
-	providers []Provider
-	models    []Entry
-	groups    []Entry
-	counts    CloudCounts
-	loaded    bool
+	url         string
+	hash        string
+	catalogHash string
+	providers   []Provider
+	models      []Entry
+	groups      []Entry
+	counts      CloudCounts
+	loaded      bool
 }
 
 type cloudEndpointState struct {
@@ -139,6 +140,7 @@ type CloudCounts struct {
 	Providers int       `json:"providers"`
 	Groups    int       `json:"groups"`
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
+	Changed   bool      `json:"changed,omitempty"`
 }
 
 // CloudSyncResult holds a validated catalog fetched by FetchCloud. Call Apply
@@ -150,32 +152,40 @@ type CloudSyncResult struct {
 }
 
 var (
-	cloudMu        sync.RWMutex
-	cloudSnap      cloudSnapshot
-	cloudSyncState cloudSyncCache
-	cloudDiskOnce  sync.Once
-	cloudSyncing   atomic.Bool
-	cloudSyncDirty atomic.Bool
-	cloudSoonMu    sync.Mutex
-	cloudSoonAt    time.Time
+	cloudMu         sync.RWMutex
+	cloudSnap       cloudSnapshot
+	cloudSyncState  cloudSyncCache
+	cloudDiskLoaded bool
+	cloudSyncing    atomic.Bool
+	cloudSyncDirty  atomic.Bool
+	cloudSoonMu     sync.Mutex
+	cloudSoonAt     time.Time
 )
 
 func cloudCachePath() string { return filepath.Join(settings.Dir(), cloudCacheName) }
 
 func loadCloudSnap() cloudSnapshot {
-	cloudDiskOnce.Do(func() {
-		if b, err := os.ReadFile(cloudCachePath()); err == nil {
-			var cf cloudCacheFile
-			if json.Unmarshal(b, &cf) == nil && cf.URL != "" && strings.EqualFold(cf.URL, cloudmode.TargetURL()) {
-				snap := buildCloudSnapshot(cf, "")
-				cloudMu.Lock()
-				if !cloudSnap.loaded {
-					cloudSnap = snap
-				}
-				cloudMu.Unlock()
+	cloudMu.RLock()
+	needDisk := !cloudDiskLoaded
+	cloudMu.RUnlock()
+	if needDisk {
+		b, err := os.ReadFile(cloudCachePath())
+		var cf cloudCacheFile
+		var snap cloudSnapshot
+		var ok bool
+		if err == nil && json.Unmarshal(b, &cf) == nil && cf.URL != "" && strings.EqualFold(cf.URL, cloudmode.TargetURL()) {
+			snap = buildCloudSnapshot(cf, "")
+			ok = true
+		}
+		cloudMu.Lock()
+		if !cloudDiskLoaded {
+			cloudDiskLoaded = true
+			if ok && !cloudSnap.loaded {
+				cloudSnap = snap
 			}
 		}
-	})
+		cloudMu.Unlock()
+	}
 	cloudMu.RLock()
 	snap := cloudSnap
 	cloudMu.RUnlock()
@@ -196,6 +206,7 @@ func ResetCloudCatalog() {
 	cloudMu.Lock()
 	cloudSnap = cloudSnapshot{}
 	cloudSyncState = cloudSyncCache{}
+	cloudDiskLoaded = false
 	cloudMu.Unlock()
 	_ = os.Remove(cloudCachePath())
 	Changed()
@@ -235,6 +246,18 @@ func rawCloudHash(baseURL string, models, providers, groups []byte) string {
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:8])
+}
+
+func canonicalCatalogHash(cf cloudCacheFile) string {
+	raw, _ := json.Marshal(struct {
+		URL       string              `json:"url"`
+		Models    []cloudModel        `json:"models"`
+		Providers []cloudProviderRow  `json:"providers"`
+		Groups    []cloudRoutingGroup `json:"groups"`
+		GWGroups  []cloudGatewayGroup `json:"gwGroups"`
+	}{cf.URL, cf.Models, cf.Providers, cf.Groups, cf.GWGroups})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
 }
 
 func buildCloudSnapshot(cf cloudCacheFile, rawHash string) cloudSnapshot {
@@ -415,23 +438,15 @@ func buildCloudSnapshot(cf cloudCacheFile, rawHash string) cloudSnapshot {
 		}
 	}
 
-	if rawHash == "" {
-		raw, _ := json.Marshal(struct {
-			URL       string
-			Models    []cloudModel
-			Providers []cloudProviderRow
-			Groups    []cloudRoutingGroup
-		}{cf.URL, cf.Models, cf.Providers, cf.Groups})
-		sum := sha256.Sum256(raw)
-		rawHash = hex.EncodeToString(sum[:8])
-	}
+	catHash := canonicalCatalogHash(cf)
 
 	return cloudSnapshot{
-		url:       cf.URL,
-		hash:      rawHash,
-		providers: provList,
-		models:    modelEntries,
-		groups:    groupEntries,
+		url:         cf.URL,
+		hash:        rawHash,
+		catalogHash: catHash,
+		providers:   provList,
+		models:      modelEntries,
+		groups:      groupEntries,
 		counts: CloudCounts{
 			Models:    len(modelEntries) + len(groupEntries),
 			Providers: len(provList),
@@ -587,25 +602,31 @@ func (r *CloudSyncResult) Apply() CloudCounts {
 	if r == nil {
 		return CloudCounts{}
 	}
+	prevSnap := loadCloudSnap()
 	snap := buildCloudSnapshot(r.cf, r.state.rawHash)
+	snapLoaded := prevSnap.loaded && strings.EqualFold(prevSnap.url, r.cf.URL)
+	catalogChanged := !snapLoaded || snap.catalogHash != prevSnap.catalogHash
+
 	cloudMu.Lock()
-	changed := snap.hash != cloudSnap.hash || !cloudSnap.loaded
 	cloudSnap = snap
 	cloudSyncState = r.state
+	cloudDiskLoaded = true
 	cloudMu.Unlock()
 
-	if changed || !fileExists(cloudCachePath()) {
+	if catalogChanged || !fileExists(cloudCachePath()) {
 		if b, err := json.Marshal(r.cf); err == nil {
 			_ = os.MkdirAll(filepath.Dir(cloudCachePath()), 0o700)
 			_ = edit.WriteAtomic(cloudCachePath(), b)
 		}
 	}
 	cloudmode.SetHealth(true, "")
-	if changed {
+	if catalogChanged {
 		Changed()
 		catalog.Touched()
 	}
-	return snap.counts
+	counts := snap.counts
+	counts.Changed = catalogChanged
+	return counts
 }
 
 // ProbeCloud checks connectivity against baseURL using parallel read-only GET
@@ -681,12 +702,14 @@ func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 		return CloudCounts{}, errors.New("cloud server not configured")
 	}
 
+	prevSnap := loadCloudSnap()
 	cloudMu.RLock()
 	prev := cloudSyncState
-	snapLoaded := cloudSnap.loaded && strings.EqualFold(cloudSnap.url, cfg.URL)
-	snapCounts := cloudSnap.counts
-	snapHash := cloudSnap.hash
 	cloudMu.RUnlock()
+	snapLoaded := prevSnap.loaded && strings.EqualFold(prevSnap.url, cfg.URL)
+	snapCounts := prevSnap.counts
+	snapRawHash := prevSnap.hash
+	prevCatalogHash := prevSnap.catalogHash
 	if !strings.EqualFold(prev.url, cfg.URL) {
 		prev = cloudSyncCache{}
 	}
@@ -744,7 +767,7 @@ func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 	nextState.rawHash = rawHash
 
 	// Second fast path: server returned 200 without ETag, but raw bytes are identical.
-	if snapLoaded && rawHash == snapHash && fileExists(cloudCachePath()) {
+	if snapLoaded && snapRawHash != "" && rawHash == snapRawHash && fileExists(cloudCachePath()) {
 		cloudMu.Lock()
 		cloudSyncState = nextState
 		cloudMu.Unlock()
@@ -792,13 +815,15 @@ func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 	}
 	snap := buildCloudSnapshot(cf, rawHash)
 
+	catalogChanged := !snapLoaded || snap.catalogHash != prevCatalogHash
+
 	cloudMu.Lock()
-	changed := snap.hash != cloudSnap.hash || !cloudSnap.loaded
 	cloudSnap = snap
 	cloudSyncState = nextState
+	cloudDiskLoaded = true
 	cloudMu.Unlock()
 
-	if changed || !fileExists(cloudCachePath()) {
+	if catalogChanged || !fileExists(cloudCachePath()) {
 		if b, err := json.Marshal(cf); err == nil {
 			_ = os.MkdirAll(filepath.Dir(cloudCachePath()), 0o700)
 			_ = edit.WriteAtomic(cloudCachePath(), b)
@@ -806,40 +831,48 @@ func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 	}
 
 	cloudmode.SetHealth(true, "")
-	if changed {
+	if catalogChanged {
 		Changed()
 		catalog.Touched()
 	}
-	return snap.counts, nil
+	counts := snap.counts
+	counts.Changed = catalogChanged
+	return counts, nil
 }
+
+const cloudSoonWait = 300 * time.Millisecond
 
 // SyncCloudSoon triggers a debounced background catalog refresh after a cloud
 // write (provider/group/key edit) so local agent pickers stay fresh. Writes
-// arriving during an in-flight sync coalesce into one trailing refresh.
+// arriving during the debounce window or an in-flight sync coalesce cleanly
+// into one trailing ForceSyncCloudNow pass.
 func SyncCloudSoon() {
-	cloudSoonMu.Lock()
-	if time.Since(cloudSoonAt) < 800*time.Millisecond {
-		cloudSyncDirty.Store(true)
-		cloudSoonMu.Unlock()
-		return
-	}
-	cloudSoonAt = time.Now()
-	cloudSoonMu.Unlock()
-
+	cloudSyncDirty.Store(true)
 	if !cloudSyncing.CompareAndSwap(false, true) {
-		cloudSyncDirty.Store(true)
 		return
 	}
 	go func() {
 		defer cloudSyncing.Store(false)
 		for {
-			cloudSyncDirty.Store(false)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			if _, err := SyncCloudNow(ctx); err != nil {
-				log.Printf("cloud: refresh after write: %v", err)
+			for cloudSyncDirty.Swap(false) {
+				cloudSoonMu.Lock()
+				wait := cloudSoonWait - time.Since(cloudSoonAt)
+				cloudSoonMu.Unlock()
+				if wait > 0 {
+					time.Sleep(wait)
+					cloudSyncDirty.Store(false)
+				}
+				cloudSoonMu.Lock()
+				cloudSoonAt = time.Now()
+				cloudSoonMu.Unlock()
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				if _, err := ForceSyncCloudNow(ctx); err != nil {
+					log.Printf("cloud: refresh after write: %v", err)
+				}
+				cancel()
 			}
-			cancel()
-			if !cloudSyncDirty.Swap(false) {
+			cloudSyncing.Store(false)
+			if !cloudSyncDirty.Load() || !cloudSyncing.CompareAndSwap(false, true) {
 				return
 			}
 		}

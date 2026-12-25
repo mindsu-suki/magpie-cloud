@@ -496,14 +496,17 @@ func cloudRoutes(mux *http.ServeMux) {
 		}
 		cloudState.clearCache()
 		cloudState.resetWebSession()
-		fetched.Apply()
+		counts := fetched.Apply()
 		if cfg.WebKey == "" {
 			if _, err := library.SyncCloudLibrary(ctx); err != nil {
 				log.Printf("cloud: library sync after save: %v", err)
 			}
 		}
-		// Keep local agent catalogs updated to the newly configured cloud URL/key.
-		go agent.SyncCatalog()
+		// Keep local agent catalogs updated when URL/key changed without a catalogHash change
+		// (when counts.Changed is true, Apply already called catalog.Touched()).
+		if !counts.Changed && (!strings.EqualFold(cfg.URL, old.URL) || cfg.EffectiveAgentKey() != old.EffectiveAgentKey()) {
+			agent.SyncCatalogSoon()
+		}
 		writeJSON(rw, currentCloudStatus())
 	})
 	mux.HandleFunc("POST /api/cloud/sync", func(rw http.ResponseWriter, r *http.Request) {
@@ -519,7 +522,6 @@ func cloudRoutes(mux *http.ServeMux) {
 				log.Printf("cloud: library sync: %v", err)
 			}
 		}
-		go agent.SyncCatalog()
 		writeJSON(rw, currentCloudStatus())
 	})
 	mux.HandleFunc("POST /api/cloud/forget", func(rw http.ResponseWriter, r *http.Request) {
@@ -861,6 +863,10 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	switch {
 	case method == http.MethodGet && path == "/api/providers":
 		return cloudRoute{target: "/v1/magpie/admin/providers", cacheTTL: 4 * time.Second, rewriteGW: true}, true
+	case method == http.MethodPost && path == "/api/providers/arrange":
+		return cloudRoute{target: "/v1/magpie/admin/provider/arrange", preferWeb: true, isWrite: true, syncAfter: true}, true
+	case method == http.MethodPost && path == "/api/providers/delete":
+		return cloudRoute{webOnly: true, isWrite: true, syncAfter: true}, true
 	case method == http.MethodPost && strings.HasPrefix(path, "/api/provider/"):
 		if path == "/api/provider/key" {
 			return cloudRoute{webOnly: true}, true
@@ -881,7 +887,14 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	case method == http.MethodGet && path == "/api/groups":
 		return cloudRoute{target: "/v1/magpie/admin/routing-groups", cacheTTL: 4 * time.Second}, true
 	case method == http.MethodPost && strings.HasPrefix(path, "/api/groups/"):
-		return cloudRoute{target: "/v1/magpie/admin/routing-groups/" + strings.TrimPrefix(path, "/api/groups/"), isWrite: true, syncAfter: true}, true
+		action := strings.TrimPrefix(path, "/api/groups/")
+		write := !isCloudGroupReadAction(action)
+		return cloudRoute{
+			target:    "/v1/magpie/admin/routing-groups/" + action,
+			preferWeb: true,
+			isWrite:   write,
+			syncAfter: write,
+		}, true
 
 	case method == http.MethodGet && (path == "/api/caller-keys" || path == "/api/caller-keys/models" || path == "/api/caller-keys/account-windows" || path == "/api/caller-keys/mcp"):
 		return cloudRoute{target: "/v1/magpie/admin/gateway-keys" + strings.TrimPrefix(path, "/api/caller-keys"), cacheTTL: 4 * time.Second}, true
@@ -930,6 +943,14 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 		return cloudRoute{webOnly: true}, true
 	}
 	return cloudRoute{}, false
+}
+
+func isCloudGroupReadAction(action string) bool {
+	switch action {
+	case "draft", "plan", "replay", "preview", "history", "community", "updates", "share", "public", "savings":
+		return true
+	}
+	return false
 }
 
 var cloudLastFree atomic.Int64
@@ -997,11 +1018,10 @@ func cloudProxy(next http.Handler) http.Handler {
 		if !ok {
 			if r.Method == http.MethodPost && r.URL.Path == "/api/agents/rescan" && cloudmode.Configured() {
 				syncCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-				if _, err := provider.ForceSyncCloudNow(syncCtx); err != nil {
+				if counts, err := provider.ForceSyncCloudNow(syncCtx); err != nil {
 					log.Printf("cloud: agents rescan catalog sync skipped: %v", err)
-				} else {
+				} else if counts.Changed {
 					cloudState.clearCache()
-					go agent.SyncCatalog()
 				}
 				cancel()
 			}
@@ -1772,7 +1792,6 @@ func handleCloudSync(rw http.ResponseWriter, r *http.Request, client *http.Clien
 		}
 	}
 	cloudState.clearCache()
-	go agent.SyncCatalog()
 	writeJSON(rw, struct {
 		stateJSON
 		Unread []string          `json:"unread,omitempty"`

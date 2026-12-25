@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/cloudmode"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -1156,5 +1157,179 @@ func TestCloudSyncAndAgentsRescan(t *testing.T) {
 	}
 	if got := provider.CloudCatalogCounts().Models; got != 2 {
 		t.Fatalf("CloudCatalogCounts().Models = %d, want 2 after agents/rescan", got)
+	}
+}
+
+func TestCloudWriteRoutesAndUnchangedHashSkipsAgents(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("MAGPIE_PLUGIN_MARKET", "off")
+
+	provider.ResetCloudCatalog()
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+	t.Cleanup(func() {
+		provider.ResetCloudCatalog()
+		cloudState.clearCache()
+		cloudState.resetWebSession()
+	})
+
+	var touched atomic.Int32
+	prevChanged := catalog.Changed
+	catalog.Changed = func() { touched.Add(1) }
+	t.Cleanup(func() { catalog.Changed = prevChanged })
+
+	var modelPhase atomic.Int32
+	modelPhase.Store(1)
+	var webPaths []string
+	var webMu sync.Mutex
+	var gwModelHits atomic.Int32
+
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			gwModelHits.Add(1)
+			switch modelPhase.Load() {
+			case 1:
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/model-a","display_name":"Model A","owned_by":"openai"}]}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/model-a","display_name":"Model A","owned_by":"openai"},{"id":"group/fast","display_name":"Fast","owned_by":"magpie"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/model-a","display_name":"Model A","owned_by":"openai"},{"id":"group/fast","display_name":"Fast","owned_by":"magpie"},{"id":"openai/model-b","display_name":"Model B","owned_by":"openai"}]}`))
+			}
+		case "/v1/magpie/admin/providers":
+			_, _ = w.Write([]byte(`{"providers":[{"id":"openai","name":"OpenAI"}],"gateway":{"calls":` + strings.Repeat("1", int(modelPhase.Load())) + `}}`))
+		case "/v1/magpie/admin/routing-groups":
+			if modelPhase.Load() == 1 {
+				_, _ = w.Write([]byte(`{"groups":[]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"groups":[{"id":"fast","ref":"group/fast","name":"Fast"}]}`))
+			}
+		case "/v1/magpie/library":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gwSrv.Close()
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/hello" {
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "wk-auto", Path: "/"})
+			w.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		webMu.Lock()
+		webPaths = append(webPaths, r.URL.Path)
+		webMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/groups/save":
+			modelPhase.Store(2)
+			_, _ = w.Write([]byte(`{"groups":[]}`))
+		case "/api/groups/first", "/api/providers/arrange", "/api/groups/plan", "/api/sync":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer webSrv.Close()
+
+	if err := cloudmode.Save(cloudmode.Config{URL: gwSrv.URL, AdminKey: "sk-admin", WebURL: webSrv.URL, WebKey: "wk-auto"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	h := cloudProxy(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Route checks: plural provider arrange and group actions use preferWeb; read-only group plan does not sync.
+	if rt, ok := matchCloudRoute(http.MethodPost, "/api/groups/first"); !ok || !rt.preferWeb || !rt.isWrite || !rt.syncAfter {
+		t.Fatalf("/api/groups/first route = %+v, ok=%v", rt, ok)
+	}
+	if rt, ok := matchCloudRoute(http.MethodPost, "/api/groups/plan"); !ok || !rt.preferWeb || rt.isWrite || rt.syncAfter {
+		t.Fatalf("/api/groups/plan route = %+v, ok=%v", rt, ok)
+	}
+	if rt, ok := matchCloudRoute(http.MethodPost, "/api/providers/arrange"); !ok || !rt.preferWeb || !rt.isWrite || !rt.syncAfter {
+		t.Fatalf("/api/providers/arrange route = %+v, ok=%v", rt, ok)
+	}
+	if rt, ok := matchCloudRoute(http.MethodPost, "/api/providers/delete"); !ok || !rt.webOnly || !rt.isWrite || !rt.syncAfter {
+		t.Fatalf("/api/providers/delete route = %+v, ok=%v", rt, ok)
+	}
+
+	// 1. Seed initial catalog (phase 1).
+	if _, err := provider.SyncCloudNow(context.Background()); err != nil {
+		t.Fatalf("initial SyncCloudNow: %v", err)
+	}
+	touched.Store(0)
+
+	// 2. Unchanged hash on POST /api/sync and POST /api/agents/rescan skips catalog.Changed.
+	for _, p := range []string{"/api/sync", "/api/agents/rescan"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, strings.NewReader("{}")))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s returned %d: %s", p, rec.Code, rec.Body.String())
+		}
+	}
+	if touched.Load() != 0 {
+		t.Fatalf("unchanged hash must skip catalog.Changed, got %d", touched.Load())
+	}
+
+	// 3. Read-only POST /api/groups/plan must not trigger SyncCloudSoon / gwModelHits.
+	hitsBefore := gwModelHits.Load()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/groups/plan", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/groups/plan returned %d: %s", rec.Code, rec.Body.String())
+	}
+	time.Sleep(450 * time.Millisecond)
+	if gwModelHits.Load() != hitsBefore || touched.Load() != 0 {
+		t.Fatalf("read-only /api/groups/plan triggered sync: hits %d->%d touched=%d", hitsBefore, gwModelHits.Load(), touched.Load())
+	}
+
+	// 4. POST /api/groups/save mutates cloud to phase 2 -> SyncCloudSoon runs and fires catalog.Changed once.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/groups/save", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/groups/save returned %d: %s", rec.Code, rec.Body.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && touched.Load() == 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if touched.Load() != 1 || provider.CloudCatalogCounts().Models != 2 {
+		t.Fatalf("after /api/groups/save: touched=%d counts=%+v; want touched=1 Models=2", touched.Load(), provider.CloudCatalogCounts())
+	}
+
+	// 5. POST /api/groups/first and POST /api/providers/arrange hit cloud web and trigger sync without spurious catalog.Changed.
+	touched.Store(0)
+	hitsBefore = gwModelHits.Load()
+	for _, p := range []string{"/api/groups/first", "/api/providers/arrange"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, strings.NewReader("{}")))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s returned %d: %s", p, rec.Code, rec.Body.String())
+		}
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && gwModelHits.Load() == hitsBefore {
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if gwModelHits.Load() == hitsBefore {
+		t.Fatal("expected /api/groups/first and /api/providers/arrange to trigger cloud sync")
+	}
+	if touched.Load() != 0 {
+		t.Fatalf("unchanged catalog after arrange/first must not fire catalog.Changed, got %d", touched.Load())
+	}
+
+	// 6. When phase 3 changes models, POST /api/agents/rescan fires catalog.Changed.
+	modelPhase.Store(3)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/agents/rescan", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK || touched.Load() != 1 || provider.CloudCatalogCounts().Models != 3 {
+		t.Fatalf("phase 3 /api/agents/rescan: code=%d touched=%d counts=%+v", rec.Code, touched.Load(), provider.CloudCatalogCounts())
 	}
 }

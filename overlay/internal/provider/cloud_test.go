@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/cloudmode"
 )
 
@@ -367,5 +368,106 @@ func TestCloudRefreshAllAndForceSync(t *testing.T) {
 
 	if sawDummyAuth.Load() {
 		t.Fatal("cloud refresh must never send Authorization: Bearer cloud")
+	}
+}
+
+func TestCloudCatalogHashSkipsUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	var touched atomic.Int32
+	prevChanged := catalog.Changed
+	catalog.Changed = func() { touched.Add(1) }
+	t.Cleanup(func() { catalog.Changed = prevChanged })
+
+	var phase atomic.Int32
+	phase.Store(1)
+	var sawINM atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			sawINM.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			if phase.Load() < 3 {
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-5","display_name":"GPT-5","owned_by":"openai"}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-5","display_name":"GPT-5","owned_by":"openai"},{"id":"group/fast","display_name":"Fast","owned_by":"magpie"}]}`))
+			}
+		case "/v1/magpie/admin/providers":
+			// Volatile fields like gateway.calls and timestamp change on phase 2 while
+			// the provider/model list itself is unchanged.
+			if phase.Load() == 1 {
+				w.Header().Set("ETag", `"p-v1"`)
+				_, _ = w.Write([]byte(`{"providers":[{"id":"openai","name":"OpenAI","icon":"openai"}],"gateway":{"calls":1,"at":"2026-12-25T00:00:00Z"}}`))
+			} else {
+				w.Header().Set("ETag", `"p-v2"`)
+				_, _ = w.Write([]byte(`{"providers":[{"id":"openai","name":"OpenAI","icon":"openai"}],"gateway":{"calls":99,"at":"2026-12-25T01:00:00Z"}}`))
+			}
+		case "/v1/magpie/admin/routing-groups":
+			if phase.Load() < 3 {
+				_, _ = w.Write([]byte(`{"groups":[]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"groups":[{"id":"fast","ref":"group/fast","name":"Fast","members":["openai/gpt-5"]}]}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	ResetCloudCatalog()
+	defer ResetCloudCatalog()
+	touched.Store(0)
+
+	// 1. Initial sync marks Changed=true and triggers catalog.Changed once.
+	c1, err := SyncCloudNow(context.Background())
+	if err != nil || !c1.Changed || touched.Load() != 1 {
+		t.Fatalf("initial sync: counts=%+v err=%v touched=%d; want Changed=true touched=1", c1, err, touched.Load())
+	}
+
+	// 2. Volatile fields (gateway.calls, timestamp, ETag) change while catalog stays identical.
+	phase.Store(2)
+	touched.Store(0)
+	c2, err := ForceSyncCloudNow(context.Background())
+	if err != nil || c2.Changed || touched.Load() != 0 {
+		t.Fatalf("volatile-only sync: counts=%+v err=%v touched=%d; want Changed=false touched=0", c2, err, touched.Load())
+	}
+
+	// 3. Cold start from disk cache with identical catalog must report Changed=false.
+	cloudMu.Lock()
+	cloudSnap = cloudSnapshot{}
+	cloudSyncState = cloudSyncCache{}
+	cloudDiskLoaded = false
+	cloudMu.Unlock()
+	touched.Store(0)
+	c3, err := SyncCloudNow(context.Background())
+	if err != nil || c3.Changed || touched.Load() != 0 {
+		t.Fatalf("cold-start identical sync: counts=%+v err=%v touched=%d; want Changed=false touched=0", c3, err, touched.Load())
+	}
+
+	// 4. SyncCloudSoon forces a fetch without If-None-Match and fires catalog.Changed when models change.
+	phase.Store(3)
+	sawINM.Store(false)
+	touched.Store(0)
+	SyncCloudSoon()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && touched.Load() == 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if touched.Load() != 1 {
+		t.Fatalf("SyncCloudSoon touched=%d, want 1", touched.Load())
+	}
+	if sawINM.Load() {
+		t.Fatal("SyncCloudSoon must use ForceSyncCloudNow without If-None-Match")
+	}
+	if got := CloudCatalogCounts(); got.Models != 2 || got.Groups != 1 {
+		t.Fatalf("after SyncCloudSoon counts=%+v, want Models=2 Groups=1", got)
 	}
 }

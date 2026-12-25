@@ -797,7 +797,7 @@ index 9e55b9f0..8b08cdaf 100644
          }
          await q;
 diff --git a/internal/gui/backend.go b/internal/gui/backend.go
-index 3618e01f..d3bf5f96 100644
+index 3618e01f..f1823050 100644
 --- a/internal/gui/backend.go
 +++ b/internal/gui/backend.go
 @@ -13,6 +13,8 @@ import (
@@ -819,7 +819,7 @@ index 3618e01f..d3bf5f96 100644
 +		plugin.DisableHost.Store(true)
 +		go provider.KeepCloudSynced(backendCtx)
 +		go library.KeepCloudLibrarySynced(backendCtx)
-+		go agent.SyncCatalog()
++		go agent.KeepCodexDaemonCurrent(backendCtx)
 +		return nil
 +	}
  	gateway.Window = true // the routing this process serves is shown on its page
