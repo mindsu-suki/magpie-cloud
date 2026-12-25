@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/cloudmode"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 func TestCloudProxyRouting(t *testing.T) {
@@ -997,5 +998,163 @@ func TestCloudUsagePreferWebAndGatewayQueryStrip(t *testing.T) {
 	}
 	if strings.Contains(gwLastQuery, "tz=") || !strings.Contains(gwLastQuery, "period=today") || !strings.Contains(gwLastQuery, "offset=0") || !strings.Contains(gwLastQuery, "limit=50") {
 		t.Fatalf("gateway /api/usage/requests query strip mismatch: %q", gwLastQuery)
+	}
+}
+
+func TestCloudSyncAndAgentsRescan(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("MAGPIE_PLUGIN_MARKET", "off")
+
+	provider.ResetCloudCatalog()
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+	t.Cleanup(func() {
+		provider.ResetCloudCatalog()
+		cloudState.clearCache()
+		cloudState.resetWebSession()
+	})
+
+	var modelPhase atomic.Int32
+	modelPhase.Store(1)
+	var webSyncHits atomic.Int32
+	var webSyncFail atomic.Bool
+
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			switch modelPhase.Load() {
+			case 1:
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/model-a","display_name":"Model A","owned_by":"openai"}]}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/model-a","display_name":"Model A","owned_by":"openai"},{"id":"openai/model-b","display_name":"Model B","owned_by":"openai"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/model-a","display_name":"Model A","owned_by":"openai"},{"id":"openai/model-b","display_name":"Model B","owned_by":"openai"},{"id":"openai/model-c","display_name":"Model C","owned_by":"openai"}]}`))
+			}
+		case "/v1/magpie/admin/providers":
+			_, _ = w.Write([]byte(`{"providers":[{"id":"openai","name":"OpenAI"}]}`))
+		case "/v1/magpie/admin/routing-groups":
+			_, _ = w.Write([]byte(`{"groups":[]}`))
+		case "/v1/magpie/library":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gwSrv.Close()
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/hello":
+			http.SetCookie(w, &http.Cookie{Name: "magpie_web_3430", Value: "wk-sync", Path: "/"})
+			w.WriteHeader(http.StatusSeeOther)
+		case "/api/sync":
+			webSyncHits.Add(1)
+			if webSyncFail.Load() {
+				http.Error(w, "cloud web boom", http.StatusInternalServerError)
+				return
+			}
+			modelPhase.Store(2)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"agents":[{"id":"remote-only"}],"unread":["slow-vendor"],"partly":[{"name":"multi","unread":1,"keys":3}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer webSrv.Close()
+
+	var localNextHits atomic.Int32
+	var localLastPath string
+	h := cloudProxy(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localNextHits.Add(1)
+		localLastPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"local":true}`))
+	}))
+
+	// 1. With WebKey: POST /api/sync triggers cloud web sync, pulls updated /v1/models,
+	// keeps local state() (never remote-only agents), preserves unread/partly, and skips local next.
+	if err := cloudmode.Save(cloudmode.Config{URL: gwSrv.URL, AdminKey: "sk-admin", WebURL: webSrv.URL, WebKey: "wk-sync"}); err != nil {
+		t.Fatalf("Save with WebKey: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sync", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/sync with WebKey failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if localNextHits.Load() != 0 {
+		t.Fatalf("POST /api/sync must not hit local handler, got %d hits", localNextHits.Load())
+	}
+	if webSyncHits.Load() != 1 {
+		t.Fatalf("expected 1 cloud web /api/sync hit, got %d", webSyncHits.Load())
+	}
+	if strings.Contains(rec.Body.String(), "remote-only") {
+		t.Fatalf("POST /api/sync must return local state(), not remote agents: %s", rec.Body.String())
+	}
+	var resp1 struct {
+		Unread []string          `json:"unread"`
+		Partly []cloudSyncPartly `json:"partly"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("unmarshal /api/sync response: %v", err)
+	}
+	if len(resp1.Unread) != 1 || resp1.Unread[0] != "slow-vendor" {
+		t.Fatalf("unread = %v, want [slow-vendor]", resp1.Unread)
+	}
+	if len(resp1.Partly) != 1 || resp1.Partly[0].Name != "multi" || resp1.Partly[0].Unread != 1 || resp1.Partly[0].Keys != 3 {
+		t.Fatalf("partly = %+v, want [{Name:multi Unread:1 Keys:3}]", resp1.Partly)
+	}
+	if got := provider.CloudCatalogCounts().Models; got != 2 {
+		t.Fatalf("CloudCatalogCounts().Models = %d, want 2", got)
+	}
+
+	// 2. Without WebKey: POST /api/sync skips cloud web, still syncs gateway models, returns 200 with no unread.
+	if err := cloudmode.Save(cloudmode.Config{URL: gwSrv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save without WebKey: %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+	webSyncHits.Store(0)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sync", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/sync without WebKey failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if webSyncHits.Load() != 0 {
+		t.Fatalf("expected 0 cloud web hits without WebKey, got %d", webSyncHits.Load())
+	}
+	if strings.Contains(rec.Body.String(), `"unread"`) {
+		t.Fatalf("expected no unread without WebKey, got %s", rec.Body.String())
+	}
+
+	// 3. When cloud web /api/sync returns 500: degrades gracefully and still refreshes gateway models.
+	if err := cloudmode.Save(cloudmode.Config{URL: gwSrv.URL, AdminKey: "sk-admin", WebURL: webSrv.URL, WebKey: "wk-sync"}); err != nil {
+		t.Fatalf("Save with WebKey (fail): %v", err)
+	}
+	cloudState.clearCache()
+	cloudState.resetWebSession()
+	webSyncFail.Store(true)
+	modelPhase.Store(3)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sync", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/sync with failing webSync failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := provider.CloudCatalogCounts().Models; got != 3 {
+		t.Fatalf("CloudCatalogCounts().Models = %d, want 3 after graceful fallback", got)
+	}
+
+	// 4. POST /api/agents/rescan refreshes cloud catalog AND still runs local next.
+	modelPhase.Store(2)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/agents/rescan", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK || localNextHits.Load() != 1 || localLastPath != "/api/agents/rescan" {
+		t.Fatalf("POST /api/agents/rescan failed: code=%d localHits=%d path=%q", rec.Code, localNextHits.Load(), localLastPath)
+	}
+	if got := provider.CloudCatalogCounts().Models; got != 2 {
+		t.Fatalf("CloudCatalogCounts().Models = %d, want 2 after agents/rescan", got)
 	}
 }

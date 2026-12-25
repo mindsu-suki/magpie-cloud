@@ -275,3 +275,97 @@ func TestCloudRoutingGroupOffArray(t *testing.T) {
 		t.Fatalf("cloudGroupEntries = %+v, want Fast Team", groups)
 	}
 }
+
+func TestCloudRefreshAllAndForceSync(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+
+	var phase atomic.Int32
+	phase.Store(1)
+	var sawDummyAuth atomic.Bool
+	var sawModelsINM atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer cloud" {
+			sawDummyAuth.Store(true)
+			http.Error(w, "unauthorized dummy cloud key", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-admin" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			if inm := r.Header.Get("If-None-Match"); inm != "" {
+				sawModelsINM.Store(true)
+				if inm == `"m-v1"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+			if phase.Load() == 1 {
+				w.Header().Set("ETag", `"m-v1"`)
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-5","display_name":"GPT-5","owned_by":"openai"}]}`))
+			} else {
+				w.Header().Set("ETag", `"m-v2"`)
+				_, _ = w.Write([]byte(`{"data":[{"id":"openai/gpt-5","display_name":"GPT-5","owned_by":"openai"},{"id":"openai/gpt-6","display_name":"GPT-6","owned_by":"openai"}]}`))
+			}
+		case "/v1/magpie/admin/providers":
+			_, _ = w.Write([]byte(`{"providers":[{"id":"openai","name":"OpenAI"},{"id":"paused","name":"Paused","off":true}]}`))
+		case "/v1/magpie/admin/routing-groups":
+			_, _ = w.Write([]byte(`{"groups":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	if err := cloudmode.Save(cloudmode.Config{URL: srv.URL, AdminKey: "sk-admin"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	ResetCloudCatalog()
+	defer ResetCloudCatalog()
+
+	// Initial sync caches ETag "m-v1".
+	c1, err := SyncCloudNow(context.Background())
+	if err != nil || c1.Models != 1 {
+		t.Fatalf("initial SyncCloudNow = %+v, %v; want 1 model", c1, err)
+	}
+
+	// Server updates model list while still returning 304 for stale "m-v1".
+	phase.Store(2)
+	sawModelsINM.Store(false)
+
+	c2, err := ForceSyncCloudNow(context.Background())
+	if err != nil || c2.Models != 2 {
+		t.Fatalf("ForceSyncCloudNow = %+v, %v; want 2 models", c2, err)
+	}
+	if sawModelsINM.Load() {
+		t.Fatal("ForceSyncCloudNow must not send If-None-Match")
+	}
+	if len(Catalog()) != 2 || len(All()) != 2 {
+		t.Fatalf("expected Catalog=2 All=2, got Catalog=%d All=%d", len(Catalog()), len(All()))
+	}
+
+	// RefreshAll and RefreshLists return enabled cloud providers without dummy "cloud" requests.
+	lists, err := RefreshAll(context.Background())
+	if err != nil {
+		t.Fatalf("RefreshAll err = %v", err)
+	}
+	if len(lists) != 1 || lists[0].ID != "openai" || lists[0].Name != "OpenAI" || lists[0].Models != 2 || lists[0].Err != nil {
+		t.Fatalf("RefreshAll lists = %+v, want single enabled openai with 2 models and nil err", lists)
+	}
+
+	lists2 := RefreshLists(context.Background())
+	if len(lists2) != 1 || lists2[0].ID != "openai" || lists2[0].Models != 2 || lists2[0].Err != nil {
+		t.Fatalf("RefreshLists = %+v, want single enabled openai with 2 models and nil err", lists2)
+	}
+
+	if sawDummyAuth.Load() {
+		t.Fatal("cloud refresh must never send Authorization: Bearer cloud")
+	}
+}

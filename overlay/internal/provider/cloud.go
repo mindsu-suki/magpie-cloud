@@ -622,6 +622,59 @@ func ProbeCloud(ctx context.Context, baseURL, adminKey, agentKey, webKey string)
 // (strictly read-only GETs, with If-None-Match and raw-body hash short-circuits),
 // updates snapshots only when changed, and notifies agents on changes.
 func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
+	return syncCloudNow(ctx, false)
+}
+
+// ForceSyncCloudNow is SyncCloudNow without If-None-Match validators so an
+// explicit user refresh always reads fresh bodies from the cloud server while
+// still skipping disk writes and Changed notifications when bytes are identical.
+func ForceSyncCloudNow(ctx context.Context) (CloudCounts, error) {
+	return syncCloudNow(ctx, true)
+}
+
+func cloudListed() []Listed {
+	snap := loadCloudSnap()
+	counts := make(map[string]int, len(snap.providers))
+	for _, e := range snap.models {
+		if e.Provider != nil && e.Provider.ID != "" {
+			counts[e.Provider.ID]++
+		}
+	}
+	out := make([]Listed, 0, len(snap.providers))
+	for _, p := range snap.providers {
+		if p.Off {
+			continue
+		}
+		name := p.Name
+		if name == "" {
+			name = p.ID
+		}
+		out = append(out, Listed{ID: p.ID, Name: name, Models: counts[p.ID]})
+	}
+	return out
+}
+
+func refreshCloudAll(ctx context.Context) ([]Listed, error) {
+	if !cloudmode.Configured() {
+		return nil, nil
+	}
+	if _, err := ForceSyncCloudNow(ctx); err != nil {
+		return nil, err
+	}
+	return cloudListed(), nil
+}
+
+func refreshCloudLists(ctx context.Context) []Listed {
+	if !cloudmode.Configured() {
+		return nil
+	}
+	if _, err := ForceSyncCloudNow(ctx); err != nil {
+		log.Printf("cloud: refresh lists: %v", err)
+	}
+	return cloudListed()
+}
+
+func syncCloudNow(ctx context.Context, force bool) (CloudCounts, error) {
 	cfg := cloudmode.Load()
 	if !cfg.Configured() {
 		cloudmode.SetHealth(false, "cloud server not configured")
@@ -638,9 +691,14 @@ func SyncCloudNow(ctx context.Context) (CloudCounts, error) {
 		prev = cloudSyncCache{}
 	}
 
+	reqState := prev
+	if force {
+		reqState = cloudSyncCache{}
+	}
+
 	client := cloudmode.HTTPClient(20 * time.Second)
 	mBody, pBody, gBody, mTag, pTag, gTag, m304, p304, g304, mErr, pErr, gErr := fetchCloudTriple(
-		ctx, client, cfg.URL, cfg.EffectiveAdminKey(), cfg.EffectiveAgentKey(), prev,
+		ctx, client, cfg.URL, cfg.EffectiveAdminKey(), cfg.EffectiveAgentKey(), reqState,
 	)
 	if mErr != nil {
 		cloudmode.SetHealth(false, mErr.Error())

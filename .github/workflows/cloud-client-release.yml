@@ -112,10 +112,10 @@ jobs:
           go test -tags nogui ./internal/cloudmode
           go test -tags nogui ./internal/plugin -run TestCloudDisablesPluginHostFromInit
           go test -tags nogui ./internal/appdir -run 'TestAgentVar|TestOtherVars|TestRegistryRead'
-          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray'
+          go test -tags nogui ./internal/provider -run 'TestCloudSyncAndCatalogInjection|TestCloudSyncETagAndRawHashShortCircuit|TestCloudFetchParallelAndApply|TestCloudRoutingGroupOffArray|TestCloudRefreshAllAndForceSync'
           go test -tags nogui ./internal/agent -run TestCloudDirectAgentWiring
           go test -tags nogui ./internal/library -run 'TestSyncCloudLibraryMergesAndRespectsETag|TestUseRemoteLibrariesSkipsCloudBorrowID'
-          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
+          go test -tags nogui ./internal/gui -run 'TestCloudProxyRouting|TestCloudLibraryMerge|TestCloudWebProxy404Message|TestCloudSeparateWebURLAndBasicAuth|TestCloudProxySingleflight|TestCloudWebCookieSingleflight|TestCloudSaveSingleWaveAndIconETagCache|TestCloudLibraryParallelAndCacheInvalidation|TestCloudRewriteGatewayPreservesRawPayload|TestCloudLowMemArgs|TestCloudWarmStepsSkipsLocalUsage|TestCloudPluginPagesAndSignInUnified|TestCloudUsagePreferWebAndGatewayQueryStrip|TestCloudSyncAndAgentsRescan|TestCloudUpdaterCheckAndDownload|TestCloudUpdaterDeltaApply|TestLightStep'
 
       - name: Split core and plugin i18n assets by language
         if: steps.need.outputs.build == 'true'
@@ -243,16 +243,12 @@ jobs:
 
           Update directly inside Magpie: **Settings → About → Version → Check**.
 
-          ### Changes in this release (merged from \`perf-client\`)
-          - **Plugin host disabled from process startup** (\`internal/plugin/cloud.go\`): disables \`magpie-bun.exe\`, background plugin listing, and page services in \`init()\` (before \`cli/main.go\` runs), eliminating the ~58–107 MB Bun child process and its 5s Trae polling in both launcher and main processes.
-          - **Conservative WebView2 & Go memory trimming (keeps frosted-glass \`backdrop-filter\` & GPU)**: disables non-visual Chromium features/switches (\`MediaRouter\`, \`OptimizationHints\`, \`TranslateUI\`, \`AutofillServerCommunication\`, \`BackForwardCache\`, \`InterestFeedContentSuggestions\`, \`--disable-background-networking\`, \`--disable-component-update\`, \`--disable-gpu-memory-buffer-video-frames\`) while respecting user flags; skips pre-warming the hidden tray panel WebView2; extends \`lowWhileHidden\` to drop WebView2 to low memory target on minimize and 15s debounced blur; skips eager local gateway usage-ledger warm-up in \`warmSteps()\`; runs throttled \`debug.FreeOSMemory()\` when hiding the main window.
-          - **Bug fixes**:
-            - Unifies all plugins onto cloud web when \`WebKey\` is set: proxies sidebar plugin pages/panels (\`/api/plugin-pages*\`, \`/api/plugin-panels\`), sandboxed plugin iframes and services (\`/_magpie/plugin/*\`), plugin-provided sign-in flows (\`/api/plugin-signin*\`, \`POST /api/signin\`), and plugin settings (\`/api/settings/plugin-{option,wallet,checkin}\`), while keeping \`noFramedAPI\` in front of \`cloudProxy\` so sandboxed iframes cannot reach \`/api/*\`.
-            - Routes \`/api/usage\`, \`/api/usage/requests\`, and \`/api/usage/quotas*\` to cloud \`magpie web\` when \`WebKey\` is set (fixing held gateway keys showing stale partial results), and strips unsupported \`tz\`/\`via\` parameters when falling back to gateway endpoints.
-            - Fixes \`cloudRoutingGroup.Off\` from \`bool\` to \`[]string\` (matching \`provider.Group.Off\`) and logs/preserves last-good payloads on admin JSON parse errors.
-            - Skips \`CloudBorrowID\` (\`"cloud"\`) in \`library.UseRemoteLibraries\` to eliminate the recurring \`no provider "cloud"\` error loop.
-          - **Build-time per-language i18n splitting** (\`scripts/split-i18n.mjs\`): splits core \`i18n.js\` (~4.2 MB) and all 6 built-in plugin \`i18n.js\` files (~2.3 MB) into \`i18n.<lang>.js\` + tiny loaders so each WebView2 window parses and keeps only the active language.
-          - **Cloud config, sync, proxy, updater & UI polling optimizations**: lock-free \`atomic.Pointer\` \`cloudmode.Load()\` cache + pooled HTTP/2 transport, parallel \`FetchCloud\`/\`ProbeCloud\` + \`ETag\`/SHA-256 short-circuit, singleflight \`webCookies\` & parallel cached \`GET /api/library\`, 60s icon cache + \`ETag\`/\`304\`, bounded 16 MB proxy cache, \`json.RawMessage\` \`rewriteCloudGatewayJSON\`, parallel updater metadata fetch + 256 KB buffered I/O, lazy registry follow, event-driven \`bark_daily\`, single-read \`KeepLinked\`, and \`stampOf\` poll diffing.
+          ### Changes in this release
+          - **Fixed model list refresh & Agent catalog updates in cloud mode**:
+            - Intercepted \`POST /api/sync\` in \`cloudProxy\` so it forwards to cloud \`magpie web\` \`POST /api/sync\` when \`WebKey\` is configured (preserving cloud \`unread\`/\`partly\` while keeping local \`state()\`), runs \`provider.ForceSyncCloudNow\` (bypassing stale 304 ETags), refreshes the local cloud catalog cache, and triggers \`agent.SyncCatalog()\`.
+            - Added \`CloudOnly\` early returns to \`provider.RefreshAll\` and \`provider.RefreshLists\` so clicking refresh or running \`magpie sync\` never probes synthetic cloud providers with the dummy \`"cloud"\` key (which caused all enabled providers to report as unread).
+            - Updated \`POST /api/cloud/sync\` to use \`ForceSyncCloudNow\`, and made \`POST /api/agents/rescan\` perform a best-effort \`ForceSyncCloudNow\` before returning local agent state.
+          - **Rebased \`cloud.patch\`** onto latest upstream \`yetone/magpie\` (\`upstream:${UP_SHORT}\`), updating \`internal/gateway/gateway.go\` and \`internal/provider/models.go\` (\`fetchNewWith\`).
           EOF
           ASSETS=(dist/magpie-cloud-windows-amd64.exe dist/SHA256SUMS)
           if [ -f dist/DELTAS.json ]; then

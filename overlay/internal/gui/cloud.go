@@ -510,7 +510,7 @@ func cloudRoutes(mux *http.ServeMux) {
 		cloudState.clearCache()
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		if _, err := provider.SyncCloudNow(ctx); err != nil {
+		if _, err := provider.ForceSyncCloudNow(ctx); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -715,6 +715,12 @@ func (s *cloudProxyState) webCookies(ctx context.Context, baseURL, basicUser, ba
 	return append([]*http.Cookie(nil), cs...), nil
 }
 
+type cloudSyncPartly struct {
+	Name   string `json:"name"`
+	Unread int    `json:"unread"`
+	Keys   int    `json:"keys"`
+}
+
 type cloudRoute struct {
 	target            string
 	unwrapData        bool
@@ -730,6 +736,7 @@ type cloudRoute struct {
 	localPageImage    bool
 	icon404           bool
 	mergeLibrary      bool
+	cloudSync         bool
 }
 
 // isCloudLibrarySubroute reports whether path under /api/library/ belongs to
@@ -840,6 +847,8 @@ func matchCloudRoute(method, path string) (cloudRoute, bool) {
 	case path == "/api/settings" || strings.HasPrefix(path, "/api/settings/"):
 		// Keep settings local in cloud-only mode unless WebKey is configured for cloud-only tabs.
 		return cloudRoute{}, false
+	case method == http.MethodPost && path == "/api/sync":
+		return cloudRoute{cloudSync: true}, true
 	case path == "/api/sync":
 		return cloudRoute{}, false
 	case path == "/api/agent-models" || strings.HasPrefix(path, "/api/agent-models/") || path == "/api/agents-off":
@@ -986,6 +995,16 @@ func cloudProxy(next http.Handler) http.Handler {
 		}
 		rt, ok := matchCloudRoute(r.Method, r.URL.Path)
 		if !ok {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/agents/rescan" && cloudmode.Configured() {
+				syncCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				if _, err := provider.ForceSyncCloudNow(syncCtx); err != nil {
+					log.Printf("cloud: agents rescan catalog sync skipped: %v", err)
+				} else {
+					cloudState.clearCache()
+					go agent.SyncCatalog()
+				}
+				cancel()
+			}
 			next.ServeHTTP(rw, r)
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/library/") {
 				cloudState.clearPrefix("LIB GET /api/library")
@@ -1012,6 +1031,10 @@ func cloudProxy(next http.Handler) http.Handler {
 				"code":  "cloud_not_configured",
 				"error": "请先在 设置 → 网络与共享 → 云端服务器 中配置云端地址和 API Key",
 			})
+			return
+		}
+		if rt.cloudSync {
+			handleCloudSync(rw, r, client, cfg)
 			return
 		}
 
@@ -1671,6 +1694,90 @@ func proxyToCloudWeb(rw http.ResponseWriter, r *http.Request, client *http.Clien
 			break
 		}
 	}
+}
+
+func cloudWebSync(ctx context.Context, client *http.Client, cfg cloudmode.Config) ([]string, []cloudSyncPartly, error) {
+	webBase := cfg.EffectiveWebURL()
+	do := func(refresh bool) (*http.Response, error) {
+		cookies, err := cloudState.webCookies(ctx, webBase, cfg.WebBasicUser, cfg.WebBasicPass, cfg.WebKey, refresh)
+		if err != nil {
+			return nil, err
+		}
+		outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, webBase+"/api/sync", bytes.NewReader([]byte("{}")))
+		if err != nil {
+			return nil, err
+		}
+		outReq.Header.Set("Content-Type", "application/json")
+		outReq.Header.Set("Accept", "application/json")
+		applyBasicAuth(outReq, cfg.WebBasicUser, cfg.WebBasicPass)
+		for _, c := range cookies {
+			outReq.AddCookie(c)
+		}
+		return client.Do(outReq)
+	}
+	resp, err := do(false)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && !isBasicAuthChallenge(resp) {
+		resp.Body.Close()
+		resp, err = do(true)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		return nil, nil, fmt.Errorf("cloud web /api/sync answered %d: %s", resp.StatusCode, msg)
+	}
+	var out struct {
+		Unread []string          `json:"unread"`
+		Partly []cloudSyncPartly `json:"partly"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, nil, err
+	}
+	return out.Unread, out.Partly, nil
+}
+
+func handleCloudSync(rw http.ResponseWriter, r *http.Request, client *http.Client, cfg cloudmode.Config) {
+	cloudState.clearCache()
+	var (
+		unread []string
+		partly []cloudSyncPartly
+	)
+	if cfg.WebKey != "" {
+		webCtx, webCancel := context.WithTimeout(r.Context(), 35*time.Second)
+		var err error
+		unread, partly, err = cloudWebSync(webCtx, client, cfg)
+		webCancel()
+		if err != nil {
+			log.Printf("cloud: web /api/sync skipped: %v", err)
+		}
+	}
+	syncCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	if _, err := provider.ForceSyncCloudNow(syncCtx); err != nil {
+		fail(rw, err)
+		return
+	}
+	if cfg.WebKey == "" {
+		if _, err := library.SyncCloudLibrary(syncCtx); err != nil {
+			log.Printf("cloud: library sync: %v", err)
+		}
+	}
+	cloudState.clearCache()
+	go agent.SyncCatalog()
+	writeJSON(rw, struct {
+		stateJSON
+		Unread []string          `json:"unread,omitempty"`
+		Partly []cloudSyncPartly `json:"partly,omitempty"`
+	}{state(), unread, partly})
 }
 
 func unwrapJSONData(body []byte) []byte {
